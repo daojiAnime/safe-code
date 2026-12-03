@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -26,19 +27,21 @@ from http.server import ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from claude_usage import read_subscription
-from desktop_gateway import CLOUDCLI_MODEL_ID, CLOUDCLI_REQUIRED, COUNT_TOKENS_PATH, MAX_MESSAGES_REQUEST, MESSAGES_PATH, CloudCliBackend, CloudCliError, GatewayError, Handler, Manager, diagnostic, load_cloudcli_config, valid_mac_workspace
-from desktop_gateway import IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE
+from desktop_gateway import CLOUDCLI_MODEL_ID, CLOUDCLI_REQUIRED, COUNT_TOKENS_PATH, MAX_MESSAGES_REQUEST, MESSAGES_PATH, CloudCliBackend, CloudCliError, GatewayError, Handler, Manager, diagnostic, load_cloudcli_config, binding_directory
+from desktop_gateway import (CloudCliKeyRejected, CloudCliWebAuthorizationError, DESKTOP_STOP_PATH,
+                             IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE, cloudcli_requires_loopback, verify_cloudcli_agent)
 from device_bridge import (DeviceAlreadyBound, DeviceError, DeviceOffline, Devices, OwnerHosts, SSH_DEVICE,
-                           paired_device, pairing_lock, read_json, device_service_problem)
+                           paired_device, listed_devices, pairing_lock, read_json, device_service_problem)
 from management import ANALYTICS_RANGES, KEY_ID, TOKEN_FIELDS, Capacity, KeyRegistry, RequestQueue, peer_disconnected, read_admin_line, send_admin
-from gateway_directory import DIRECTORY, REMOTE_FIELDS, DirectoryError, GatewayDirectory, installed_directory
+from gateway_directory import (DIRECTORY, ISSUE_ADMIN_TIMEOUT, REMOTE_FIELDS, DirectoryError, GatewayDirectory,
+                               installed_directory, is_remote_issue)
 from pricing import usage_price
-from prompt_review import PromptReviewer
+from prompt_review import PromptBlocked, PromptReviewer
 
 PUBLIC_ENABLED = 'public-enabled'
 PUBLIC_ORIGIN = 'public-origin'
 PUBLIC_CONCURRENCY = 'public-concurrency'
-GATEWAY_REVISION = 46
+GATEWAY_REVISION = 77
 DESKTOP_HISTORY = '/v1/desktop-history'
 DESKTOP_FOLLOWUPS = '/v1/desktop-followups'
 PUBLIC_KEY_QUEUE = 'public-key-queue'
@@ -53,7 +56,7 @@ TICKET_AUTH_KEY = bytes.fromhex('bf8145e375d11db0fdd2fb0d9734fdda504c5a480fc2eae
 class PublicManager(Manager):
     # Recovery uses only history supplied to this authenticated, per-key gateway.
     restore_desktop_history = True
-    unrestricted_tools = True
+    default_cloudcli_auto = True
 
     def __init__(self, folder, config, *, require_cloudcli=True, review_prompt=None):
         super().__init__(folder, config, require_cloudcli=require_cloudcli, review_prompt=review_prompt)
@@ -127,11 +130,28 @@ class PublicManager(Manager):
                 self.clear_turn_usage(conversation.turn_id)
 
 
+class AdminServer(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, address, manage):
+        self.local_lock = threading.Lock()
+        self.manage = manage
+        super().__init__(address, AdminHandler)
+
+    def dispatch(self, request):
+        # Waiting for another gateway must not block that gateway's own
+        # incoming operation when the two gateways manage each other.
+        if is_remote_issue(request):
+            return self.manage(request)
+        with self.local_lock:
+            return self.manage(request)
+
+
 class AdminHandler(socketserver.StreamRequestHandler):
     def handle(self):
         self.request.settimeout(6)
         try:
-            result={'value':self.server.manage(read_admin_line(self.rfile))}
+            result={'value':self.server.dispatch(read_admin_line(self.rfile))}
         except (ValueError, KeyError, TypeError) as error:
             result={'error':str(error)}
         except (OSError, sqlite3.Error):
@@ -228,11 +248,21 @@ class PublicHandler(Handler):
         try:
             allowed = self.server.registry.model_policy(self.digest)
             manager = self.manager
+            if self.path.partition('?')[2] == 'catalog=web':
+                if self.headers.get('X-SafeCode-Key-Check') == '1':
+                    verify_cloudcli_agent(manager.cloudcli.config)
+                catalog = manager.cloudcli.catalog(allowed, web_desktop=True)
+                return self.reply(200, {**catalog, 'cloudcliWebAccountConfigured':
+                                        bool(manager.cloudcli.config.get('desktopQuestions'))})
             return self.reply(200, manager.catalog() if allowed is None else manager.cloudcli.catalog(allowed))
+        except CloudCliKeyRejected as error:
+            return self.device_error(error.status, str(error), 'cloudcli_backend_key_rejected')
+        except CloudCliWebAuthorizationError as error:
+            return self.device_error(error.status, str(error), error.code)
         except GatewayError as error:
             return self.device_error(error.status, str(error))
         except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error):
-            return self.device_error(503, 'CloudCLI model discovery unavailable')
+            return self.device_error(503, 'CloudCLI model discovery unavailable', 'cloudcli_model_catalog_unavailable')
 
     def desktop_history(self):
         if not self.server.public_enabled:
@@ -252,27 +282,45 @@ class PublicHandler(Handler):
                 return self.device_error(403, '同步历史需要已配对的本机设备。')
             self.device = binding.chat_binding(self.digest, self.platform, device, proof)
             cloud = self.manager.cloudcli
-            if not cloud or not cloud.config.get('desktopQuestions'):
-                return self.device_error(503, CLOUDCLI_REQUIRED)
+            if not cloud:
+                return self.device_error(503, CLOUDCLI_REQUIRED, 'cloudcli_not_configured')
+            if not cloud.config.get('desktopQuestions'):
+                return self.device_error(503, 'CloudCLI 网页授权不可用。', 'cloudcli_web_auth_unavailable')
+            prefetch = self.headers.get('X-SafeCode-History-Prefetch') == '1'
+            def running_ids():
+                return sorted({row['sessionId'] for row in cloud.running_sessions()
+                               if isinstance(row, dict) and isinstance(row.get('sessionId'), str)})
             if self.path == DESKTOP_HISTORY:
                 if self.headers.get('X-SafeCode-History-Mirror') == '1':
-                    result = {'developer': True, **cloud.desktop_history_index(mirror=True)}
+                    allow_partial = self.headers.get('X-SafeCode-History-Partial') == '1'
+                    result = {'developer': True, **cloud.desktop_history_index(mirror=True, allow_partial=allow_partial)}
+                    if prefetch:
+                        result['deferredSessions'] = running_ids()
                 else:
                     result = {'developer': True, 'projects': cloud.desktop_history_index()}
             else:
                 path = re.fullmatch(r'/v1/desktop-history/([a-f0-9-]{36})/([a-f0-9-]{36})', self.path)
                 if path is None:
                     return self.device_error(404, '找不到该网页会话。')
+                if prefetch and path[2] in running_ids():
+                    return self.device_error(409, '会话正在工作，完成后再读取历史。')
                 result = cloud.desktop_history_export(*path.groups())
             if not self.server.registry.desktop_policy(self.digest)[0]:
                 return self.device_error(403, '此 Key 未启用开发者模式。')
+            if self.path != DESKTOP_HISTORY:
+                # A full transcript can take longer to deliver than a small API reply.
+                self.connection.settimeout(60)
             return self.reply(200, result)
+        except DeviceOffline:
+            return self.device_error(503, '请先恢复本机设备回连。', 'device_offline')
         except DeviceError:
             return self.device_error(403, '同步历史需要已配对的本机设备。')
+        except CloudCliWebAuthorizationError as error:
+            return self.device_error(error.status, 'CloudCLI 网页授权不可用，请联系网关管理员检查 CloudCLI 网页登录设置。', error.code)
         except CloudCliError as error:
-            return self.device_error(error.status, str(error))
+            return self.device_error(error.status, str(error), 'cloudcli_history_read_failed')
         except (OSError, sqlite3.Error):
-            return self.device_error(503, '暂时无法同步网页历史。')
+            return self.device_error(503, '暂时无法同步网页历史。', 'cloudcli_history_read_failed')
 
     def desktop_followups(self):
         if not self.server.public_enabled:
@@ -287,8 +335,10 @@ class PublicHandler(Handler):
                 return self.device_error(403, '回填后续回复需要已配对的本机设备。')
             self.device = binding.chat_binding(self.digest, self.platform, device, proof)
             cloud = self.manager.cloudcli
-            if not cloud or not cloud.config.get('desktopQuestions'):
-                return self.device_error(503, CLOUDCLI_REQUIRED)
+            if not cloud:
+                return self.device_error(503, CLOUDCLI_REQUIRED, 'cloudcli_not_configured')
+            if not cloud.config.get('desktopQuestions'):
+                return self.device_error(503, 'CloudCLI 网页授权不可用。', 'cloudcli_web_auth_unavailable')
             developer = self.server.registry.desktop_policy(self.digest)[0]
             if self.path == DESKTOP_FOLLOWUPS:
                 result = {'scopes': cloud.desktop_followup_scopes(developer)}
@@ -300,8 +350,12 @@ class PublicHandler(Handler):
             if not self.server.registry.enabled(self.digest) or developer and not self.server.registry.desktop_policy(self.digest)[0]:
                 return self.device_error(403, '此 Key 的回填权限已变更。')
             return self.reply(200, result)
+        except DeviceOffline:
+            return self.device_error(503, '请先恢复本机设备回连。', 'device_offline')
         except DeviceError:
             return self.device_error(403, '回填后续回复需要已配对的本机设备。')
+        except CloudCliWebAuthorizationError as error:
+            return self.device_error(error.status, 'CloudCLI 网页授权不可用，请联系网关管理员检查 CloudCLI 网页登录设置。', error.code)
         except CloudCliError as error:
             return self.device_error(error.status, str(error))
         except (OSError, sqlite3.Error):
@@ -345,7 +399,24 @@ class PublicHandler(Handler):
         except (DeviceError,OSError,sqlite3.Error):
             return False
 
+    def diagnostic_result(self, status, error_type):
+        report = super().diagnostic_result(status, error_type)
+        if report and (status == 503 or (status == 409 and report['stage'] == 'session_route')) and self.digest:
+            endpoint = 'count_tokens' if self.path.partition('?')[0] == COUNT_TOKENS_PATH else 'messages'
+            reason = self.device_failure or report['errorType']
+            if status == 409:
+                reason = self.route_conflict
+                if reason not in ('question_closing', 'session_unmatched', 'previous_unconfirmed'):
+                    reason = 'session_conflict'
+            logging.getLogger(__name__).warning(
+                'SafeCode Desktop %d request=%s endpoint=%s stage=%s reason=%s elapsed_ms=%d',
+                status, report['id'], endpoint, report['stage'], reason, report['gatewayMs'])
+        return report
+
     def do_POST(self):
+        self.digest = None
+        self.device_failure = None
+        self.route_conflict = None
         self.device = None
         if self.path.partition('?')[0] in ('/v1/cloudcli/messages', '/v1/cloudcli/messages/count_tokens'):
             self.path = self.path.replace('/v1/cloudcli/', '/v1/', 1)
@@ -356,7 +427,7 @@ class PublicHandler(Handler):
 
     def handle_public(self):
         path = self.path.partition('?')[0]
-        if path not in (MESSAGES_PATH, COUNT_TOKENS_PATH, '/v1/device-control'):
+        if path not in (MESSAGES_PATH, COUNT_TOKENS_PATH, DESKTOP_STOP_PATH, '/v1/device-control'):
             return self.reply(404, {'error':{'message':'Unknown endpoint'}})
         if not self.server.public_enabled:
             return self.public_disabled()
@@ -393,6 +464,9 @@ class PublicHandler(Handler):
         except (OSError, sqlite3.Error):
             return self.reject_device_message(503, '暂时无法检查本机设备状态，请稍后重试。',
                                               'device_state_unavailable')
+        if path == DESKTOP_STOP_PATH:
+            self.close_connection = True
+            return self.desktop_stop(self.server.account(self.digest, self.platform, self.device, create=False))
         super().handle_messages()
 
     def verify_admitted_device(self):
@@ -415,6 +489,8 @@ class PublicHandler(Handler):
             raise GatewayError('设备授权已失效，请在 Safe Code 重新验证设备。', 403) from None
 
     def reject_device_message(self, status, message, code=None):
+        if status == 503 and code in ('device_offline', 'device_service_unavailable', 'device_state_unavailable'):
+            self.device_failure = code
         # Read a bounded request before closing TLS so the rejection body reaches the relay.
         try:
             remaining = int(self.headers.get('Content-Length', '0'))
@@ -496,15 +572,22 @@ class PublicHandler(Handler):
 
     def public_disabled(self):
         self.close_connection = True
-        return self.reply(403, {'error': {'type': 'permission_error', 'message': PUBLIC_DISABLED_MESSAGE}})
+        return self.reply(403, {'error': {'type': 'permission_error', 'message': PUBLIC_DISABLED_MESSAGE, 'code': 'public_gateway_disabled'}})
 
     def backend_required(self):
-        return self.reply(503, {'type': 'error', 'error': {'type': 'api_error', 'message': CLOUDCLI_REQUIRED}})
+        return self.device_error(503, CLOUDCLI_REQUIRED, 'cloudcli_not_configured')
 
     def check_model(self, model):
         allowed = self.server.registry.model_policy(self.digest)
         if allowed is not None and model not in allowed:
             raise CloudCliError('This model is not allowed for this API Key', 403)
+
+    def blocked_message(self, requested, message):
+        return {'id': 'msg_'+uuid.uuid4().hex, 'type': 'message', 'role': 'assistant',
+                'model': requested if isinstance(requested, str) and requested else 'unknown',
+                'content': [{'type': 'text', 'text': message}],
+                'stop_reason': 'end_turn', 'stop_sequence': None,
+                'usage': {'input_tokens': 0, 'output_tokens': 0}}
 
     def execute_message(self, data, **options):
         if not isinstance(data,dict):
@@ -519,6 +602,15 @@ class PublicHandler(Handler):
             stream = options.get('stream')
             manager = self.server.account(self.digest, self.platform, self.device, create=False)
             if manager is not None and manager.cloudcli is not None:
+                def authorize_resume(resolved_model):
+                    self.verify_admitted_device()
+                    self.check_model(resolved_model)
+                resumed = manager.cloudcli.resume_active(data, authorize=authorize_resume, **options)
+                if resumed is not None:
+                    return resumed
+                steered = manager.cloudcli.steer_active(manager, data, authorize=authorize_resume, **options)
+                if steered is not None:
+                    return steered
                 manager.cloudcli.request_previous_stop(data, options.get('session_header'))
             with self.server.queue.slot(self.digest, lambda: peer_disconnected(self.connection),
                                         on_wait=stream.queue_ping if stream is not None else None):
@@ -540,7 +632,13 @@ class PublicHandler(Handler):
                     origin = self.server.public_origin
                     gateway = urlsplit(origin).hostname if origin else socket.gethostname()
                     labels = (user, gateway) if (encoded or options.get('session_header') or data.get('metadata')) else None
-                    return manager.run({**data, '_safeCodeLabels':labels}, **options, check_model=self.check_model)
+                    portable = (self.headers.get('X-SafeCode-Portable-History') == '1'
+                                and bool(device.get('workspace_machine')))
+                    return manager.run({**data, '_safeCodeLabels':labels, '_safeCodePortableHistory':portable},
+                                       **options, check_model=self.check_model)
+                except PromptBlocked:
+                    record.update(outcome='blocked', status=200)
+                    raise
                 except GatewayError as error:
                     record.update(outcome='failed', status=error.status)
                     raise
@@ -560,6 +658,9 @@ class PublicHandler(Handler):
                     record['model'] = getattr(manager.accounting, 'model', model)
                     self.server.registry.record(self.digest, record['model'],
                                                 record['outcome'] != 'success', usage, request=record)
+        except PromptBlocked as error:
+            record.update(outcome='blocked', status=200)
+            return self.blocked_message(requested, str(error))
         except GatewayError as error:
             if started is None:
                 record.update(status=error.status, outcome='limited' if error.status in (402, 429) else 'canceled')
@@ -584,10 +685,7 @@ class PublicServer(ThreadingHTTPServer):
 
     def __init__(self, root, config):
         cloudcli = load_cloudcli_config()
-        questions = cloudcli.get('desktopQuestions') if cloudcli else None
-        if cloudcli and not ipaddress.ip_address(config['bind']).is_loopback and (
-                cloudcli.get('hostControl') or
-                questions and ('tokenFile' in questions or not cloudcli.get('desktopToolApprovals'))):
+        if cloudcli and not ipaddress.ip_address(config['bind']).is_loopback and cloudcli_requires_loopback(cloudcli):
             raise ValueError('Direct CloudCLI gateways cannot use a shared workstation or disable configured Desktop tool approvals.')
         self.root, self.config = root, {**config, 'cloudcli': cloudcli}
         self.review_prompt = PromptReviewer(root, cloudcli)
@@ -688,6 +786,7 @@ class PublicServer(ThreadingHTTPServer):
                 folder.mkdir(mode=0o700, parents=True, exist_ok=True)
                 m = PublicManager(folder, {**self.config, 'instance':digest[:32], 'clientPlatform':platform,
                                            'pairedDevice':device}, review_prompt=self.review_prompt)
+                m.answer_translator = self.review_prompt.answer_translator
                 m.account_footer = lambda model, usage: self.account_footer(digest, model, usage)
                 if m.cloudcli:
                     m.cloudcli.parallel = True
@@ -696,6 +795,10 @@ class PublicServer(ThreadingHTTPServer):
                     if device and device.get('workspace_machine'):
                         m.cloudcli.desktop_key = digest
                         m.cloudcli.desktop_key_note = lambda: self.registry.key_note(digest)
+                        m.cloudcli.portable_sources = lambda: [
+                            (key, self.root/'sessions'/f'{key}-{platform}-{anchor}'/'cloudcli-history.sqlite3')
+                            for key, anchor in self.registry.desktop_history_sources(platform, device['workspace_machine'])
+                            if key != digest]
                 m.live_slots = self.turns
                 m.webfetch_slots = self.webfetch_turns
                 self.accounts[identity] = m
@@ -773,7 +876,8 @@ class PublicServer(ThreadingHTTPServer):
         connector = 'multi-gateway.sock'
         try:
             if (self.root/connector).is_socket():
-                response = send_admin(self.root, json.dumps(request, ensure_ascii=False).encode(), socket_name=connector)
+                response = send_admin(self.root, json.dumps(request, ensure_ascii=False).encode(), socket_name=connector,
+                                      timeout=ISSUE_ADMIN_TIMEOUT if is_remote_issue(request) else 25)
             else:
                 response = installed_directory(self.root, request)
                 if response is None:
@@ -834,7 +938,8 @@ class PublicServer(ThreadingHTTPServer):
         operation = request.get('action')
         if operation == 'public_status':
             status = {'enabled': self.public_enabled, 'backend': 'cloudcli' if self.config['cloudcli'] else 'unconfigured',
-                      'gatewayRevision': GATEWAY_REVISION}
+                      'gatewayRevision': GATEWAY_REVISION,
+                      'cloudcliWebAccountConfigured': bool((self.config['cloudcli'] or {}).get('desktopQuestions'))}
             if status['enabled'] and request.get('runtime') is True:
                 active, waiters, concurrency = self.queue.snapshot()
                 status.update(active=sum(active.values()), waiting=sum(waiters.values()),
@@ -847,7 +952,7 @@ class PublicServer(ThreadingHTTPServer):
             if self.config['cloudcli'] is None:
                 raise ValueError(CLOUDCLI_REQUIRED)
             (self.root/PUBLIC_ENABLED).touch(mode=0o600, exist_ok=True)
-            return {'enabled': self.public_enabled, 'backend': 'cloudcli', 'gatewayRevision': GATEWAY_REVISION}
+            return self.manage({'action': 'public_status'})
         if not self.public_enabled:
             raise ValueError(PUBLIC_DISABLED_MESSAGE)
         if operation in DIRECTORY or 'gateway_target' in request:
@@ -881,7 +986,10 @@ class PublicServer(ThreadingHTTPServer):
                     return {'projects': self.catalog_backend.managed_projects()}
                 except CloudCliError as error:
                     raise ValueError(str(error)) from None
-            return {'models': self.catalog_backend.managed_models()}
+            try:
+                return {'models': self.catalog_backend.managed_models()}
+            except CloudCliError as error:
+                raise ValueError(str(error)) from None
         if operation == 'remember_subscription':
             with self.usage_lock:
                 return self.remember_subscription(request.get('sample'))
@@ -929,11 +1037,12 @@ class PublicServer(ThreadingHTTPServer):
         if operation=='list':
             active, waiters, concurrency = self.queue.snapshot()
             keys = self.registry.list(include_project_bindings=request.get('include_project_bindings') is True)
+            bindings = listed_devices(self.root, (key['id'] for key in keys))
             for key in keys:
                 key['active_count'] = active.get(key['id'], 0)
                 key['active'] = bool(key['active_count'])
                 key['waiting'] = waiters.get(key['id'],0)
-                key['bound_device'] = paired_device(self.root, key['id'])
+                key['bound_device'] = bindings.get(key['id'])
             result = {'keys':keys,'origin':self.public_origin,
                       'activation_required':any(key['enabled'] for key in keys),
                       'can_delete_revoked_keys': True, 'key_policy_supported': True,
@@ -993,17 +1102,17 @@ class PublicServer(ThreadingHTTPServer):
                                 self.manage({'action': 'project_catalog'})['projects']}
                     used_projects = set()
                     for item in submitted:
-                        if (not isinstance(item, dict) or not isinstance(item.get('project_id'), str)
-                                or not valid_mac_workspace(item.get('directory'))):
-                            raise ValueError('请选择 CloudCLI 项目并填写 Mac 上 Code 环境的绝对路径。')
-                        project_id, directory = item['project_id'], item['directory']
+                        directory = binding_directory(item.get('directory')) if isinstance(item, dict) else None
+                        if directory is None or not isinstance(item.get('project_id'), str):
+                            raise ValueError('请选择 CloudCLI 项目并填写 Windows 或 Mac 的 Code 工作目录绝对路径。')
+                        project_id = item['project_id']
                         if directory in bindings or project_id in used_projects or project_id not in projects:
                             raise ValueError('项目或本机目录重复，或者项目已归档，请重新选择。')
                         project = projects[project_id]
                         path = Path(project['path'])
                         if not path.is_dir() or path.resolve() != path:
                             raise ValueError('CloudCLI 项目目录不可用。')
-                        bindings[directory] = {**project, 'directory': directory}
+                        bindings[directory] = {**project, 'directory': str(directory)}
                         used_projects.add(project_id)
                 settings['project_bindings'] = json.dumps(list(bindings.values()), ensure_ascii=False) if bindings else None
             if operation=='issue':
@@ -1215,7 +1324,10 @@ if __name__=='__main__':
     elif args.command=='admin':
         import sys
         try:
-            response=send_admin(args.state,sys.stdin.buffer.readline(8193))
+            raw = sys.stdin.buffer.readline(8193)
+            request = json.loads(raw)
+            timeout = ISSUE_ADMIN_TIMEOUT + 2 if is_remote_issue(request) else 25
+            response = send_admin(args.state, raw, timeout=timeout)
             print(json.dumps(response,ensure_ascii=False))
         except (ValueError,OSError) as error:
             print(json.dumps({'error':str(error)},ensure_ascii=False))
@@ -1230,9 +1342,8 @@ if __name__=='__main__':
             with open_public_server(args.state,json.loads((args.state/'config.json').read_text())) as server:
                 admin_socket=args.state/'admin.sock'
                 admin_socket.unlink(missing_ok=True)
-                with socketserver.UnixStreamServer(str(admin_socket),AdminHandler) as admin:
+                with AdminServer(str(admin_socket), server.manage) as admin:
                     admin_socket.chmod(0o600)
-                    admin.manage=server.manage
                     worker=threading.Thread(target=admin.serve_forever,daemon=True)
                     worker.start()
                     signal.signal(signal.SIGTERM,lambda *_:threading.Thread(target=server.shutdown,daemon=True).start())

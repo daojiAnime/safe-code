@@ -7,15 +7,15 @@ enum SafeCodeType {
 }
 
 enum GatewayStyle {
-    static let paper = color(0xf5f7f4)
+    static let paper = color(0xf6f6f6)
     static let surface = NSColor.white
-    static let ink = color(0x182a24)
-    static let muted = color(0x566b61)
-    static let line = color(0xdce5de)
+    static let ink = color(0x252525)
+    static let muted = color(0x606060)
+    static let line = color(0xdcdcdc)
     static let accent = color(0x24664f)
-    static let wash = color(0xe6f2e9)
-    static let header = color(0xf0f4f0)
-    static let grayLine = color(0x85938d)
+    static let wash = color(0xf0f0f0)
+    static let header = color(0xf4f4f4)
+    static let grayLine = color(0x919191)
     static let danger = color(0x9f3839)
     static let dangerWash = color(0xfaeeee)
 
@@ -167,7 +167,7 @@ final class GatewayColumnHeader: NSTableHeaderCell {
         NSRect(x: cellFrame.minX, y: cellFrame.maxY-1, width: cellFrame.width, height: 1).fill()
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = .byTruncatingTail
-        if ["限频", "请求", "Token", "已用 / 余额", "等待", "处理耗时", "估算费用"].contains(stringValue) {
+        if ["限频", "请求", "Token", "已用 / 余额", "等待", "处理耗时", "估算费用", "操作"].contains(stringValue) {
             style.alignment = .right
         }
         let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: SafeCodeType.small, weight: .semibold),

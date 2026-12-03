@@ -66,6 +66,10 @@ if [[ ${SAFECODE_INITIAL_API_INSTALL:-} == 1 ]]; then
         exit 1
     }
 fi
+if ! runuser -u "$user" -- /usr/bin/python3 -I -c 'import websocket' 2>/dev/null; then
+    apt-get install -y python3-websocket
+    runuser -u "$user" -- /usr/bin/python3 -I -c 'import websocket'
+fi
 stage_program "$app"
 runuser -u "$user" -- python3 - "$state" "$bind" "$port" "$public_ip" "${SAFECODE_INITIAL_API_INSTALL:-}" <<'PY'
 import json,sys,os,ipaddress

@@ -14,7 +14,9 @@ namespace SafeCode.Core;
 
 public sealed partial class SshSession : IDisposable
 {
-    private static readonly TimeSpan SshConnectTimeout=TimeSpan.FromSeconds(18);
+    private static readonly TimeSpan SshLoginTimeout = TimeSpan.FromSeconds(120);
+    private static readonly TimeSpan SshRetryBannerTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan SshSetupTimeout = TimeSpan.FromSeconds(90);
     private SshClient? client;
     private string remoteDirectory = "";
     private string prefix = "";
@@ -25,6 +27,7 @@ public sealed partial class SshSession : IDisposable
     private byte[]? trustedKey;
     private string hostKeyName = "";
     private ConnectionSettings? connection;
+    private SshRoute sshRoute = SshRoute.Direct;
     public ServerInfo? Server { get; private set; }
     public string Fingerprint { get; private set; } = "";
     public string Host => connection?.Host ?? "";
@@ -47,58 +50,134 @@ public sealed partial class SshSession : IDisposable
             throw new ArgumentException("服务器地址或端口无效。");
         if (!Regex.IsMatch(settings.Username, @"^[a-zA-Z_][a-zA-Z0-9_.-]{0,31}$")) throw new ArgumentException("用户名格式无效。");
         connection = settings;
-        var info = new PasswordConnectionInfo(settings.Host, settings.Port, settings.Username, settings.Password) { Timeout = SshConnectTimeout, RetryAttempts = 2 };
-        client = new MountSshClient(info) { KeepAliveInterval = TimeSpan.FromSeconds(20) };
-        HostTrustRequiredException? trustRequired=null;
-        client.HostKeyReceived += (_, e) =>
-        {
-            var fingerprint = "SHA256:" + Convert.ToBase64String(SHA256.HashData(e.HostKey)).TrimEnd('=');
-            try{e.CanTrust=VerifyOrConfirm(settings,fingerprint,confirmHost);}
-            catch(HostTrustRequiredException error){trustRequired=error;e.CanTrust=false;}
-            if (e.CanTrust)
-            {
-                trustedKey = e.HostKey.ToArray(); Fingerprint = fingerprint;
-                using var bytes = new MemoryStream(e.HostKey); using var reader = new BinaryReader(bytes);
-                int length = System.Net.IPAddress.NetworkToHostOrder(reader.ReadInt32());
-                hostKeyName = Encoding.ASCII.GetString(reader.ReadBytes(length));
-            }
-        };
+        HostTrustRequiredException? trustRequired = null;
+        string? setupStage = null;
         try
         {
-            await client.ConnectAsync(cancellationToken);
+            var routes = await SshRoute.RankAsync(settings, cancellationToken);
+            var retryTimedOutBanner = false;
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                var route = routes[Math.Min(attempt, routes.Length - 1)];
+                var info = route.Password(settings);
+                info.Timeout = SshLoginTimeout;
+                info.RetryAttempts = 2;
+                var candidate = new MountSshClient(info) { KeepAliveInterval = TimeSpan.FromSeconds(20) };
+                client = candidate;
+                var hostKeyReceived = false;
+                candidate.HostKeyReceived += (_, e) =>
+                {
+                    hostKeyReceived = true;
+                    var fingerprint = "SHA256:" + Convert.ToBase64String(SHA256.HashData(e.HostKey)).TrimEnd('=');
+                    try { e.CanTrust = VerifyOrConfirm(settings, fingerprint, confirmHost); }
+                    catch (HostTrustRequiredException error) { trustRequired = error; e.CanTrust = false; }
+                    if (e.CanTrust)
+                    {
+                        trustedKey = e.HostKey.ToArray();
+                        Fingerprint = fingerprint;
+                        using var bytes = new MemoryStream(e.HostKey);
+                        using var reader = new BinaryReader(bytes);
+                        int length = System.Net.IPAddress.NetworkToHostOrder(reader.ReadInt32());
+                        hostKeyName = Encoding.ASCII.GetString(reader.ReadBytes(length));
+                    }
+                };
+                Log?.Invoke($"正在尝试 SSH {route.Label}…");
+                using var loginDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                loginDeadline.CancelAfter(SshLoginTimeout);
+                // Keep the normal login window on slow servers. Only the extra banner attempt is shorter.
+                if (retryTimedOutBanner)
+                {
+                    loginDeadline.CancelAfter(SshRetryBannerTimeout);
+                    candidate.ServerIdentificationReceived += (_, _) => loginDeadline.CancelAfter(SshLoginTimeout);
+                }
+                try
+                {
+                    await candidate.ConnectAsync(loginDeadline.Token);
+                    loginDeadline.Token.ThrowIfCancellationRequested();
+                    sshRoute = route;
+                    break;
+                }
+                catch (Exception error) when (attempt == 0 && !hostKeyReceived && !cancellationToken.IsCancellationRequested &&
+                    CanRetryLogin(error, info, routes.Length > 1, loginDeadline.Token))
+                {
+                    DisposeMountResource(candidate);
+                    client = null;
+                    if (routes.Length == 1)
+                    {
+                        retryTimedOutBanner = !ClosedBeforeIdentification(error);
+                        Log?.Invoke(retryTimedOutBanner
+                            ? "等待 SSH 协议标识超时，重新连接一次。"
+                            : "SSH 服务在发送协议标识前关闭了连接，稍后重试一次。");
+                        await Task.Delay(TimeSpan.FromMilliseconds(750), cancellationToken);
+                    }
+                }
+                catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested && loginDeadline.IsCancellationRequested)
+                {
+                    throw new SshOperationTimeoutException("SSH 登录超时。", error);
+                }
+            }
+            using var setupDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            setupDeadline.CancelAfter(SshSetupTimeout);
+            var setupToken = setupDeadline.Token;
+            setupStage = "读取操作系统信息";
             Log?.Invoke("SSH 认证成功，检查操作系统…");
             string osRelease;
-            try{osRelease=await ExecuteTextAsync("cat /etc/os-release", cancellationToken);}
+            try{osRelease=await ExecuteTextAsync("cat /etc/os-release", setupToken);}
             catch(InvalidOperationException){throw new UnsupportedOsException("无法安装环境：未能识别为 Debian 13，请确认系统类型并检查连接；未写入部署文件。");}
             Log?.Invoke("操作系统信息已读取。");
             var osInfo = ParseOsRelease(osRelease);
             if (!IsSupportedDebian13(osInfo))
                 throw new UnsupportedOsException("无法安装环境：本软件仅支持 Debian 13（当前为 " + osInfo.GetValueOrDefault("PRETTY_NAME", "未知系统") + "）。当前服务器未通过系统检查，未写入任何部署文件。");
-            string uid = (await ExecuteTextAsync("id -u", cancellationToken)).Trim();
+            setupStage = "检查服务器权限";
+            string uid = (await ExecuteTextAsync("id -u", setupToken)).Trim();
             if (uid != "0")
             {
-                try{await ExecuteTextAsync("sudo -n true", cancellationToken);}
+                try{await ExecuteTextAsync("sudo -n true", setupToken);}
                 catch(InvalidOperationException){throw new InvalidOperationException("此账户没有免密 sudo 安装权限，请使用 root 或配置免密 sudo 后重新连接。");}
                 prefix = "sudo -n ";
             }
-            if ((await ExecuteTextAsync("command -v python3 >/dev/null 2>&1 && printf yes || true", cancellationToken)).Trim() != "yes")
+            if ((await ExecuteTextAsync("command -v python3 >/dev/null 2>&1 && printf yes || true", setupToken)).Trim() != "yes")
             {
+                setupStage = "安装 Python 3 运行环境";
                 Log?.Invoke("未检测到 Python 3，正在安装基础运行环境…");
                 await ExecuteTextAsync(prefix + "env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 update && " + prefix + "env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 -y --no-install-recommends install python3", cancellationToken);
             }
-            remoteDirectory = (await ExecuteTextAsync("mktemp -d /tmp/safe-code.XXXXXXXX", cancellationToken)).Trim();
+            setupStage = "准备并上传部署模块";
+            remoteDirectory = (await ExecuteTextAsync("mktemp -d /tmp/safe-code.XXXXXXXX", setupToken)).Trim();
             Log?.Invoke("准备远端部署模块…");
-            using var sftp = MakeSftp(); await sftp.ConnectAsync(cancellationToken);
-            await UploadManagementModulesAsync(sftp, remoteDirectory, cancellationToken);
+            using var sftp = MakeSftp(); await sftp.ConnectAsync(setupToken);
+            await UploadManagementModulesAsync(sftp, remoteDirectory, setupToken);
             WriteKnownHost();
             Log?.Invoke("部署模块已就绪，检查服务器环境…");
-            Server = await RequestAsync<ServerInfo>("inspect", null, cancellationToken);
+            setupStage = "读取服务器环境";
+            Server = await RequestAsync<ServerInfo>("inspect", null, setupToken);
             Log?.Invoke("检测服务器实际出口 IP…");
-            try{observedEgressIp=(await RequestAsync<EgressProbe>("egress_probe",null,cancellationToken)).Ip;Server.ObservedEgressIp=observedEgressIp;}catch{Log?.Invoke("出口 IP 暂未确认，可在进阶设置中选择。");}
+            try{observedEgressIp=(await RequestAsync<EgressProbe>("egress_probe",null,setupToken)).Ip;Server.ObservedEgressIp=observedEgressIp;}catch{Log?.Invoke("出口 IP 暂未确认，可在进阶设置中选择。");}
+            cancellationToken.ThrowIfCancellationRequested();
             return Server;
         }
-        catch { DisposeMountResource(client); client = null;if(trustRequired!=null)throw trustRequired;throw; }
+        catch (Exception error)
+        {
+            DisposeMountResource(client);
+            client = null;
+            if (trustRequired != null) throw trustRequired;
+            if (setupStage != null && !cancellationToken.IsCancellationRequested &&
+                (SshRoute.IsNetworkFailure(error) || error is OperationCanceledException))
+                throw new SshSetupConnectionException(setupStage,error);
+            throw;
+        }
     }
+    private static bool CanRetryLogin(Exception error, ConnectionInfo info, bool hasAlternateRoute, CancellationToken deadline)
+    {
+        var timedOut = error is OperationCanceledException && deadline.IsCancellationRequested;
+        if (hasAlternateRoute) return timedOut || SshRoute.IsNetworkFailure(error);
+        return ClosedBeforeIdentification(error) ||
+               string.IsNullOrEmpty(info.ServerVersion) && (timedOut || error is SshOperationTimeoutException);
+    }
+
+    public static bool ClosedBeforeIdentification(Exception error) => error is SshConnectionException &&
+        error.Message.Contains("before a valid SSH identification string was received", StringComparison.OrdinalIgnoreCase);
+
     public static Dictionary<string,string> ParseOsRelease(string input) => input.Split('\n').Where(x => x.Contains('=')).Select(x => x.Split('=', 2)).ToDictionary(x => x[0].Trim(), x => x[1].Trim().Trim('"'));
     public static bool IsSupportedDebian13(IReadOnlyDictionary<string, string> os)
     {
@@ -160,11 +239,20 @@ public sealed partial class SshSession : IDisposable
     private SftpClient MakeSftp(ConnectionSettings? settings = null)
     {
         settings ??= connection ?? throw new InvalidOperationException("尚未连接服务器。");
-        var sftp = new SftpClient(settings.Host, settings.Port, settings.Username, settings.Password);
+        var sftp = new SessionSftpClient(sshRoute.Password(settings));
         PinHostKeyAlgorithms(sftp.ConnectionInfo);
         sftp.HostKeyReceived += (_, e) => e.CanTrust = trustedKey != null && CryptographicOperations.FixedTimeEquals(trustedKey, e.HostKey);
         return sftp;
     }
+    private sealed class SessionSftpClient(PasswordConnectionInfo info) : SftpClient(info)
+    {
+        protected override void Dispose(bool disposing)
+        {
+            try { base.Dispose(disposing); }
+            finally { if (disposing) info.Dispose(); }
+        }
+    }
+
     public async Task<string> ExecuteTextAsync(string text, CancellationToken ct = default)
     {
         if (client == null) throw new InvalidOperationException("服务器未连接。");
@@ -414,7 +502,9 @@ public sealed partial class SshSession : IDisposable
     public async Task VerifyWorkspaceKeyAsync(CancellationToken ct = default)
     {
         CreateWorkspaceKey(); var account = await RequestAsync<AccountInfo>("account_info", null, ct);
-        using var work = new SshClient(Host, Port, account.Username, new PrivateKeyFile(KeyPath));
+        using var key = new PrivateKeyFile(KeyPath);
+        using var authentication = new PrivateKeyAuthenticationMethod(account.Username, key);
+        using var work = new SshClient(sshRoute.Connection(Host, Port, account.Username, authentication));
         PinHostKeyAlgorithms(work.ConnectionInfo);
         work.HostKeyReceived += (_, e) => e.CanTrust = trustedKey != null && CryptographicOperations.FixedTimeEquals(trustedKey, e.HostKey);
         await work.ConnectAsync(ct); using var command = work.CreateCommand("id -un"); await command.ExecuteAsync(ct);
@@ -441,6 +531,7 @@ public sealed partial class SshSession : IDisposable
     public static string Quote(string value) => "'" + value.Replace("'", "'\"'\"'") + "'";
     public void Dispose()
     {
+        CloseCloudCliForward();
         lock (desktopForwardGate)
         {
             desktopForwardClosed = true;

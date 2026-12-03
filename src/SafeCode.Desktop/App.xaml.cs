@@ -6,6 +6,7 @@ public partial class App : Application
     private const string SingleInstanceMutexName = @"Global\SafeCode.Desktop.SingleInstance";
     private System.Threading.Mutex? singleInstance;
     private bool ownsSingleInstance;
+    private readonly CancellationTokenSource trialStop = new();
     protected override async void OnStartup(StartupEventArgs e)
     {
         if(e.Args.Length==2&&e.Args[0]=="--host-bridge-install"){ShutdownMode=ShutdownMode.OnExplicitShutdown;int code=await HostBridgeInstaller.RunAsync(e.Args[1]);Shutdown(code);return;}
@@ -13,18 +14,44 @@ public partial class App : Application
             string dir=System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SafeCode");System.IO.Directory.CreateDirectory(dir);
             System.IO.File.WriteAllText(System.IO.Path.Combine(dir,"last-error.txt"),exception.Exception.ToString());
         };
+        string? trialCode = null;
+        if (e.Args.FirstOrDefault() == "--website-trial")
+        {
+            const string prefix = "safecode://trial/open/";
+            string url = e.Args.Length == 2 ? e.Args[1] : "";
+            trialCode = url.StartsWith(prefix, StringComparison.Ordinal) ? url[prefix.Length..] : null;
+            if (!WebsiteTrialPipe.Valid(trialCode)) { Shutdown(); return; }
+        }
         if (!TryAcquireSingleInstance())
         {
-            MessageBox.Show("Safe Code 已在运行，请使用已打开的程序，或从其所在 Windows 会话的右下角托盘显示主界面。", "Safe Code");
-            Shutdown();
-            return;
+            try
+            {
+                var deadline = Environment.TickCount64 + 8000;
+                do
+                {
+                    if (await WebsiteTrialPipe.TryDeliverAsync(trialCode)) { Shutdown(); return; }
+                    // The previous window may have completed its normal shutdown meanwhile.
+                    if (TryAcquireSingleInstance()) break;
+                } while (Environment.TickCount64 < deadline);
+            }
+            catch (Exception error) when (error is System.IO.IOException or UnauthorizedAccessException or OperationCanceledException) { }
+            if (!ownsSingleInstance)
+            {
+                MessageBox.Show("已有 SafeCode 未能响应。请从右下角托盘显示主窗口。若刚升级或曾右键以管理员身份启动，请从原托盘安全退出，再双击桌面图标或重新点击官网试用。", "Safe Code");
+                Shutdown();
+                return;
+            }
         }
         base.OnStartup(e);
         if(e.Args.Length>=3&&e.Args[0]=="--acceptance")System.IO.File.WriteAllText(e.Args[2]+".stage.log","启动\n");
         var window = new MainWindow(e.Args); MainWindow = window; window.Show();
+        if (trialCode != null) window.ReceiveWebsiteTrial(trialCode);
+        try { await WebsiteTrialPipe.ListenAsync(code => Dispatcher.InvokeAsync(() => window.ActivateFromLaunch(code)).Task, trialStop.Token); }
+        catch (OperationCanceledException) when (trialStop.IsCancellationRequested) { }
     }
     protected override void OnExit(ExitEventArgs e)
     {
+        trialStop.Cancel();
         try
         {
             if (ownsSingleInstance) singleInstance?.ReleaseMutex();

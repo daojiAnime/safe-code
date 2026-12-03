@@ -29,6 +29,7 @@ OPERATIONS=LEGACY_OPERATIONS|{
 LEGACY_SIGNALS={'package_lock_wait','dns_failure','disk_full','package_fetch_failed','package_interrupted','remote_started','packages_present','request_uploaded','job_started','ssh_authenticated','agent_ready','package_unpacking','package_configuring'}
 SIGNALS=LEGACY_SIGNALS|{'claude_download_started','claude_download_verified'}
 ERRORS={'ssh_auth_failed','ssh_timeout','ssh_connection_failed','network_error','json_invalid','mount_failed','mount_timeout','mount_target_invalid','deployment_busy','none','cancelled','directory_not_found','file_not_found','access_denied','timeout','crypto_error','http_error','io_error','invalid_argument','operation_failed'}|LEGACY_SIGNALS
+DESKTOP_LAUNCH_ERRORS={'desktop_ssh_unavailable','desktop_not_ready'}
 RELAY_ERRORS={'gateway_invalid_request','gateway_auth_failed','gateway_conflict','gateway_rate_limited',
               'gateway_not_supported','gateway_upstream_failed'}
 SITES={'unknown','account_draft_clear','account_draft_save','account_draft_read','remote_task','directory_mount','connection'}
@@ -39,11 +40,12 @@ GATEWAY_ERROR_TYPES = {
 GATEWAY_CHOICES = {
     'endpoint': {'messages','models','count_tokens'}, 'platform': {'macos','windows'},
     'backend': {'claude_code','cloudcli','unknown'},
-    'stage': {'gateway_auth','device_check','request_decode','gateway_validation','gateway_queue',
+    'stage': {'local_device_check','gateway_auth','device_check','request_decode','gateway_validation','gateway_queue',
               'session_route','cloudcli_connect','cloudcli_response','cli_turn','anthropic_response'},
     'modelFamily': {'opus','sonnet','haiku','fable','mythos'},
     'errorType': GATEWAY_ERROR_TYPES, 'anthropicError': GATEWAY_ERROR_TYPES,
     'anthropicEvidence': {'cli_event','cli_error_text'},
+    'deviceReason': {'device_offline','device_service_unavailable','device_state_unavailable'},
 }
 GATEWAY_BOUNDS = {
     'active': 1000000, 'waiting': 1000000, 'slots': 1000000, 'gatewayMs': 900000,
@@ -57,6 +59,8 @@ GATEWAY_STATUSES = {'httpStatus','gatewayStatus','cloudcliStatus','anthropicStat
 def validate_gateway(detail):
     if not isinstance(detail, dict) or not {'endpoint','platform','responseBytes','sseError'} <= detail.keys():
         raise ValueError('网关诊断字段无效')
+    if 'deviceReason' in detail and (detail.get('httpStatus') != 503 or detail.get('stage') != 'device_check'):
+        raise ValueError('设备错误码与诊断阶段不符')
     for key, value in detail.items():
         if key in GATEWAY_CHOICES:
             valid = isinstance(value, str) and value in GATEWAY_CHOICES[key]
@@ -88,6 +92,8 @@ def validate_diagnostic(report,extended=False, gateway=False):
         validate_gateway(report['gateway'])
     operations=OPERATIONS if extended else LEGACY_OPERATIONS
     errors=ERRORS|RELAY_ERRORS if extended else ERRORS
+    if extended and report['operation']=='desktop_launch' and report['outcome']=='failure':
+        errors=errors|DESKTOP_LAUNCH_ERRORS
     for key,allowed in [('operation',operations),('outcome',{'success','failure','cancelled'}),('errorKind',errors),('failureSite',SITES)]:
         if not isinstance(report[key],str) or report[key] not in allowed:raise ValueError('诊断值不受支持')
     if not extended and report['errorKind'] in {'ssh_auth_failed','ssh_timeout','ssh_connection_failed','network_error','json_invalid','mount_failed','mount_timeout','mount_target_invalid','deployment_busy'}:raise ValueError('旧版诊断错误码无效')

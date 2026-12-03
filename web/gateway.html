@@ -19,20 +19,27 @@
         <h1>网关总览</h1>
         <span id="gateway-version">网关版本 —</span>
       </div>
-      <div class="actions">
+      <div class="gateway-target">
         <select id="gateway-selector" aria-label="选择网关"><option value="local">本机网关</option></select>
         <button type="button" class="mg-gear" aria-label="多网关管理" aria-haspopup="dialog">多网关</button>
+      </div>
+      <div class="gateway-primary-actions">
         <button id="refresh" type="button">刷新</button>
-        <button id="gateway-prompt-review" type="button" aria-haspopup="dialog" disabled>前置审查 <span id="prompt-review-state" hidden></span></button>
-        <button id="gateway-key-queue" type="button" aria-haspopup="dialog" disabled>API 排队 <span id="key-queue-state" hidden></span></button>
-        <button id="gateway-concurrency" type="button" aria-haspopup="dialog" disabled>处理槽位</button>
-        <div id="gateway-claude-limits" class="gateway-quota" role="group" aria-label="Claude 订阅用量">
-          <span>Claude 用量</span><span hidden>5 小时剩余 <strong data-limit="five_hour"></strong></span><span hidden>7 天剩余 <strong data-limit="seven_day"></strong></span><button type="button" class="quota-refresh" aria-label="查询 Claude 用量" title="查询 Claude 用量"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 8a8 8 0 1 0 0 8m0-12v4h-4"/></svg></button>
-        </div>
         <button id="refresh-ticket" type="button" aria-haspopup="dialog" disabled>更新旧 Key</button>
         <button id="create-key" class="primary" type="button" disabled>＋ 创建密钥</button>
       </div>
     </header>
+
+    <div class="gateway-controls">
+      <div class="gateway-policies" role="group" aria-label="请求处理设置">
+        <button id="gateway-prompt-review" type="button" aria-haspopup="dialog" disabled>前置审查 <span id="prompt-review-state" hidden></span></button>
+        <button id="gateway-key-queue" type="button" aria-haspopup="dialog" disabled>API 排队 <span id="key-queue-state" hidden></span></button>
+        <button id="gateway-concurrency" type="button" aria-haspopup="dialog" disabled>处理槽位</button>
+      </div>
+      <div id="gateway-claude-limits" class="gateway-quota" role="group" aria-label="Claude 订阅用量">
+          <span>Claude 用量</span><span hidden>5 小时剩余 <strong data-limit="five_hour"></strong></span><span hidden>7 天剩余 <strong data-limit="seven_day"></strong></span><button type="button" class="quota-refresh" aria-label="查询 Claude 用量" title="查询 Claude 用量"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 8a8 8 0 1 0 0 8m0-12v4h-4"/></svg></button>
+      </div>
+    </div>
 
     <div class="metrics" aria-label="网关概览">
       <div><span>启用密钥</span><strong id="metric-keys">—</strong><small id="metric-keys-detail">全部密钥</small></div>
@@ -65,7 +72,7 @@
           <option value="requests">请求数最多</option><option value="tokens">Token 最多</option>
         </select>
       </div>
-      <div class="table-frame">
+      <div class="table-frame" tabindex="0" role="region" aria-label="密钥列表">
         <table class="keys-table">
           <thead><tr><th scope="col">备注 / 密钥 ID</th><th scope="col">状态</th><th scope="col">模型 / 失效时间</th><th scope="col" class="number">限频</th><th scope="col" class="number">请求</th><th scope="col" class="number">Token</th><th scope="col" class="number">已用 / 余额</th><th scope="col">最近使用</th><th scope="col">操作</th></tr></thead>
           <tbody id="key-rows"></tbody>
@@ -158,10 +165,10 @@
           <option value="">全部结果</option><option value="success">成功</option><option value="failed">失败</option><option value="limited">受限</option><option value="canceled">已取消</option>
         </select>
         <button id="clear-key-filter" type="button" hidden>显示所有密钥</button>
-        <span id="request-caption" class="muted">最近 30 条 · 新采集的请求</span>
+        <span id="request-caption" class="muted">仅显示有 Token 的请求</span>
       </div>
-      <div class="table-frame">
-        <table>
+      <div class="table-frame" tabindex="0" role="region" aria-label="请求列表">
+        <table class="requests-table">
           <thead><tr><th scope="col">时间</th><th scope="col">密钥</th><th scope="col">模型</th><th scope="col">结果</th><th scope="col" class="number">等待</th><th scope="col" class="number">处理耗时</th><th scope="col" class="number">Token</th></tr></thead>
           <tbody id="request-rows"></tbody>
         </table>
@@ -178,7 +185,7 @@
         <p>审查模型 · DeepSeek Flash</p>
         <label>DeepSeek API Key
           <input id="prompt-review-key" type="password" maxlength="512" autocomplete="new-password" placeholder="粘贴 DeepSeek API Key" spellcheck="false">
-          <small id="prompt-review-key-note">开启后，本轮提示词文字会发送给 DeepSeek。</small>
+          <small id="prompt-review-key-note">开启安全审查时，本轮提示词文字会发送给 DeepSeek。</small>
         </label>
         <label class="prompt-review-switch">
           <span>安全审查</span><input id="prompt-review-enabled" type="checkbox" role="switch">
@@ -186,6 +193,10 @@
         <label class="prompt-review-switch">
           <span><span id="prompt-review-language-label">语言替换</span><small id="prompt-review-language-note">由上方模型把通过审查的提示词翻译成英文。</small></span>
           <input id="prompt-review-language" type="checkbox" role="switch" aria-labelledby="prompt-review-language-label" aria-describedby="prompt-review-language-note" disabled>
+        </label>
+        <label class="prompt-review-switch">
+          <span><span id="prompt-review-answer-label">回答翻译</span><small id="prompt-review-answer-note">开启后，回复中的英文正文会发送给上方模型翻译成中文。</small></span>
+          <input id="prompt-review-answer" type="checkbox" role="switch" aria-labelledby="prompt-review-answer-label" aria-describedby="prompt-review-answer-note" disabled>
         </label>
         <p id="prompt-review-status" class="notice" role="status" hidden></p>
       </div>
@@ -250,9 +261,10 @@
           <label><span><input id="developer-mode" type="checkbox"> 开发者模式（自用建议打开）</span><small>用此 Key 打开桌面 Code 时，同步 CloudCLI 网页历史。</small></label>
           <label id="raw-messages-field" hidden><span><input id="raw-messages" type="checkbox"> 跳过网关附加提示词（不建议打开）</span><small>按原样将输入文字发送给 CloudCLI。</small></label>
         </div>
+        <p id="desktop-policy-hint" class="muted" hidden></p>
         <details id="project-settings" hidden>
           <summary>绑定 CloudCLI 项目</summary>
-          <p><small>在 Mac 的 Code 里选择对应文件夹后，新会话会进入网页上的原项目。此设置需要已配对的桌面设备。</small></p>
+          <p><small>在 Windows 或 Mac 的 Code 里选择对应文件夹后，新会话会进入网页上的原项目。此设置需要已配对的桌面设备。</small></p>
           <p id="project-status" class="muted" role="status" hidden></p>
           <div id="project-bindings"></div>
           <button id="add-project" type="button" hidden>添加项目绑定</button>

@@ -62,9 +62,11 @@ with tempfile.TemporaryDirectory(prefix='safe-code-mount-') as directory:
     config=Path(directory)/'fixture.json';config.write_text(json.dumps({'directory':directory,'port':listener.getsockname()[1],'key':base64.b64encode(key.asbytes()).decode()}))
     dll=sys.argv[1] if len(sys.argv)>1 else str(root/'.local/mount-fix-build/bin/SafeCode.Verify/debug/SafeCode.Verify.dll')
     try:
-        result=subprocess.run([str(root/'.local/dotnet/dotnet'),dll,'mount-fixture',str(config)],capture_output=True,text=True,timeout=40)
+        runner=[os.environ['SAFECODE_VERIFY']] if 'SAFECODE_VERIFY' in os.environ else [str(root/'.local/dotnet/dotnet'),dll]
+        result=subprocess.run([*runner,'mount-fixture',str(config)],capture_output=True,text=True,timeout=40)
         print(result.stdout,end='');assert result.returncode==0,result.stderr
-        assert [r['op'] for r in requests]==['mount_apply','mount_apply','mount_apply','mount_remove','mount_apply','mount_remove','fixture_error']
+        assert [r['op'] for r in requests]==['mount_apply','mount_recover','mount_apply','mount_remove','mount_apply','mount_remove','fixture_error']
+        assert requests[1]['options']=={**requests[0]['options'],'reapplyIfMissing':True}, '重复保存应使用相同的端口、凭据和映射'
     finally:
         stopped.set();listener.close()
         for t in transports:t.close()

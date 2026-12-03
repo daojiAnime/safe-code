@@ -24,7 +24,6 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
     private let requestCaption = NSTextField(labelWithString: "")
     private var searchBox: NSView!
     private let empty = NSTextField(labelWithString: "")
-    private let totals = NSStackView()
     private var analysis: GatewayAnalysis!
     private var listToolbar: NSView!
     private var listFrame: NSView!
@@ -52,11 +51,14 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
     private var keyHistory: [String: Any]?
     private var timer: Timer?
     private var fetching = false
+    private var initialQuotaTimer: Timer?
+    private var initialQuotaHandled = false
     private var checkingQuota = false
     private var quotaAvailable = false
     private var busy = false
     private var currentColumns: [String] = []
     var ready: Bool { !snapshot.isEmpty && quotaAvailable }
+    var metricColumnOrigins: [CGFloat] { metricTitles.map { $0.convert(.zero, to: view).x } }
 
     init(openDirectory: @escaping () -> Void = {}, manage: @escaping Manage) {
         self.openDirectory = openDirectory
@@ -82,7 +84,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         let root = NSStackView()
         root.orientation = .vertical
         root.alignment = .leading
-        root.spacing = 10
+        root.spacing = 12
         root.translatesAutoresizingMaskIntoConstraints = false
         page.addSubview(root)
         NSLayoutConstraint.activate([
@@ -119,20 +121,21 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         updateDot.isHidden = true
         let version = row([versionLabel, updateDot], spacing: 2)
         version.alignment = .top
-        let title = NSStackView(views: [heading, version])
-        title.orientation = .vertical
-        title.alignment = .leading
-        title.spacing = 1
+        let title = row([heading, version], spacing: 10)
         let directory = button("多网关", #selector(showDirectory))
-        let toolbar = row([title, NSView(), directory, refresh, reviewButton, slots, quotaButton, update, create])
-        append(toolbar, to: root)
-        root.setCustomSpacing(19, after: toolbar)
+        let header = row([title, directory, NSView(), refresh, update, create])
+        header.setCustomSpacing(16, after: title)
+        append(header, to: root)
+        append(GatewayStyle.rule(), to: root)
+        let policies = row([reviewButton, slots, NSView(), quotaButton])
+        append(policies, to: root)
 
-        totals.alignment = .top
-        totals.distribution = .fillEqually
-        totals.spacing = 11
+        let totals = NSView()
+        totals.wantsLayer = true
+        totals.layer?.backgroundColor = GatewayStyle.line.cgColor
+        var previousCard: NSView?
         let titles = ["启用密钥", "累计请求", "累计 Token", "累计估算费用", "执行中 / 排队"]
-        for (index, title) in titles.enumerated() {
+        for title in titles {
             let label = GatewayStyle.label(title, color: GatewayStyle.muted, size: SafeCodeType.small, weight: .medium)
             let value = GatewayStyle.label("—", size: SafeCodeType.large, weight: .bold)
             value.font = .monospacedDigitSystemFont(ofSize: SafeCodeType.large, weight: .bold)
@@ -142,14 +145,25 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
             stack.alignment = .leading
             stack.spacing = 4
             let card = GatewayStyle.surface(stack, inset: NSEdgeInsets(top: 13, left: 15, bottom: 12, right: 15),
-                                            fill: index == titles.count-1 ? GatewayStyle.wash : GatewayStyle.surface)
-            totals.addArrangedSubview(card)
+                                            radius: 0, border: false)
+            card.translatesAutoresizingMaskIntoConstraints = false
+            totals.addSubview(card)
+            NSLayoutConstraint.activate([
+                card.topAnchor.constraint(equalTo: totals.topAnchor),
+                card.bottomAnchor.constraint(equalTo: totals.bottomAnchor)
+            ])
+            if let previousCard {
+                card.leadingAnchor.constraint(equalTo: previousCard.trailingAnchor, constant: 1).isActive = true
+                card.widthAnchor.constraint(equalTo: previousCard.widthAnchor).isActive = true
+            } else {
+                card.leadingAnchor.constraint(equalTo: totals.leadingAnchor).isActive = true
+            }
+            previousCard = card
             metricTitles.append(label)
             totalLabels.append(value)
             metricDetails.append(detail)
         }
-        append(totals, to: root)
-
+        previousCard?.trailingAnchor.constraint(equalTo: totals.trailingAnchor).isActive = true
         queueNow.font = .systemFont(ofSize: SafeCodeType.small, weight: .semibold)
         queueNow.textColor = GatewayStyle.ink
         queueWaiting.font = .systemFont(ofSize: SafeCodeType.small)
@@ -158,10 +172,21 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         queueCapacity.style = .bar
         queueCapacity.controlSize = .small
         queueCapacity.widthAnchor.constraint(equalToConstant: 132).isActive = true
-        queue = GatewayStyle.surface(row([queueNow, NSView(), queueCapacity, queueWaiting], spacing: 12),
-              inset: NSEdgeInsets(top: 9, left: 14, bottom: 9, right: 14), radius: 8)
+        let queueContents = GatewayStyle.surface(row([queueNow, NSView(), queueCapacity, queueWaiting], spacing: 12),
+              inset: NSEdgeInsets(top: 8, left: 15, bottom: 8, right: 15), radius: 0, border: false)
+        let queueStrip = NSStackView(views: [GatewayStyle.rule(), queueContents])
+        queueStrip.orientation = .vertical
+        queueStrip.alignment = .width
+        queueStrip.spacing = 0
+        queue = queueStrip
         queue.isHidden = true
-        append(queue, to: root)
+        let overview = NSStackView()
+        overview.orientation = .vertical
+        overview.alignment = .width
+        overview.spacing = 0
+        append(totals, to: overview)
+        append(queueStrip, to: overview)
+        append(GatewayStyle.surface(overview, radius: 8), to: root)
 
         notice.font = .systemFont(ofSize: SafeCodeType.small)
         notice.textColor = GatewayStyle.muted
@@ -202,7 +227,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         clearKeyFilter = button("显示所有密钥", #selector(clearHistory))
         requestCaption.font = .systemFont(ofSize: SafeCodeType.small)
         requestCaption.textColor = GatewayStyle.muted
-        listToolbar = row([searchBox, filter, sort, requestFilter, clearKeyFilter, NSView(), requestCaption])
+        listToolbar = row([searchBox, requestFilter, clearKeyFilter, NSView(), filter, sort, requestCaption])
         append(listToolbar, to: root)
         analysis = GatewayAnalysis(changePeriod: { [weak self] in self?.loadSnapshot(background: false) },
                                    showRequests: { [weak self] in self?.selectTab(2) })
@@ -266,7 +291,6 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
 
     func start() {
         refresh(nil)
-        queryQuota()
         timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.view.window?.isVisible == true, self.view.window?.attachedSheet == nil else { return }
@@ -280,6 +304,9 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
     func stop() {
         timer?.invalidate()
         timer = nil
+        initialQuotaTimer?.invalidate()
+        initialQuotaTimer = nil
+        initialQuotaHandled = true
     }
 
     private func button(_ title: String, _ action: Selector, kind: GatewayButton.Kind = .standard) -> GatewayButton {
@@ -317,6 +344,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
             case .success(let response):
                 self.snapshot = response as? [String: Any] ?? [:]
                 self.showGatewayVersion(self.snapshot)
+                self.scheduleInitialQuota()
                 if !background { self.notice.stringValue = "" }
                 self.notice.isHidden = self.notice.stringValue.isEmpty
                 self.updateTotals()
@@ -332,8 +360,43 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         }
     }
 
+    private func scheduleInitialQuota() {
+        guard !initialQuotaHandled, initialQuotaTimer == nil else { return }
+        if let sample = snapshot["subscription"] as? [String: Any] {
+            displayQuota(sample, showError: false)
+            if quotaAvailable, let at = sample["sampled_at"] as? NSNumber,
+               Date().timeIntervalSince1970 - at.doubleValue < 60 {
+                initialQuotaHandled = true
+                return
+            }
+        }
+        initialQuotaTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.initialQuotaHandled else { return }
+                self.initialQuotaTimer = nil
+                if self.view.window?.isVisible == true && self.view.window?.attachedSheet == nil { self.queryQuota() }
+            }
+        }
+    }
+
+    private func displayQuota(_ value: [String: Any], showError: Bool) {
+        let windows = value["windows"] as? [String: [String: Any]] ?? [:]
+        let labels = [("five_hour", "5 小时"), ("seven_day", "7 天")].compactMap { name, label -> String? in
+            guard let used = (windows[name]?["used"] as? NSNumber)?.doubleValue else { return nil }
+            let remaining = max(0, min(100, 100-used))
+            return label + "剩余 " + Display.percent(remaining)
+        }
+        quotaAvailable = value["state"] as? String == "available"
+        quotaButton.title = (["Claude 用量"] + labels).joined(separator: "  ")
+        quotaButton.toolTip = value["reason"] as? String ?? quotaButton.title
+        if showError && !quotaAvailable { showNotice(quotaButton.toolTip ?? "用量暂不可用") }
+    }
+
     @objc private func queryQuota() {
         guard !checkingQuota, !busy else { return }
+        initialQuotaTimer?.invalidate()
+        initialQuotaTimer = nil
+        initialQuotaHandled = true
         checkingQuota = true
         quotaButton.isEnabled = false
         quotaButton.title = "查询中…"
@@ -343,16 +406,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
             switch response {
             case .success(let result):
                 let value = result as? [String: Any] ?? [:]
-                let windows = value["windows"] as? [String: [String: Any]] ?? [:]
-                let labels = [("five_hour", "5 小时"), ("seven_day", "7 天")].compactMap { name, label -> String? in
-                    guard let used = (windows[name]?["used"] as? NSNumber)?.doubleValue else { return nil }
-                    let remaining = max(0, min(100, 100-used))
-                    return label + "剩余 " + Display.percent(remaining)
-                }
-                self.quotaAvailable = value["state"] as? String == "available"
-                self.quotaButton.title = (["Claude 用量"] + labels).joined(separator: "  ")
-                self.quotaButton.toolTip = value["reason"] as? String ?? self.quotaButton.title
-                if !self.quotaAvailable { self.showNotice(self.quotaButton.toolTip ?? "用量暂不可用") }
+                self.displayQuota(value, showError: true)
             case .failure(let error):
                 self.quotaButton.title = "Claude 用量"
                 self.quotaButton.toolTip = error.localizedDescription
@@ -474,8 +528,8 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
             return
         }
         if section == 0 {
-            columns([("note","备注 / 密钥 ID",121),("status","状态",66),("policy","模型 / 失效时间",129),("rpm","限频",66),("requests","请求",56),
-                     ("tokens","Token",86),("cost","已用 / 余额",92),("last","最近使用",104),("actions","操作",205)])
+            columns([("note","备注 / 密钥 ID",152),("status","状态",72),("policy","模型 / 失效时间",129),("rpm","限频",78),("requests","请求",65),
+                     ("tokens","Token",86),("cost","已用 / 余额",96),("last","最近使用",118),("actions","操作",202)])
             let keyword = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             var matching = keys.filter { key in
                 let statusMatches = filter.indexOfSelectedItem == 0 || keyState(key) == filter.titleOfSelectedItem
@@ -498,8 +552,10 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
             let outcomes = ["", "success", "failed", "limited", "canceled"]
             let outcome = outcomes[requestFilter.indexOfSelectedItem]
             let recent = (keyHistory?["recent"] ?? snapshot["recent"]) as? [[String: Any]] ?? []
-            visibleRows = outcome.isEmpty ? recent : recent.filter { $0["outcome"] as? String == outcome }
-            requestCaption.stringValue = keyHistory.map { "仅查看 · " + keyName($0) } ?? "最近 30 条 · 新采集的请求"
+            let measured = recent.filter { (($0["tokens"] as? NSNumber)?.int64Value ?? 0) > 0 }
+            visibleRows = outcome.isEmpty ? measured : measured.filter { $0["outcome"] as? String == outcome }
+            let caption = "最近 \(measured.count) 条有 Token 的请求"
+            requestCaption.stringValue = keyHistory.map { keyName($0) + " · " + caption } ?? caption
         }
         let itemHeight: CGFloat = section == 0 ? 57 : 40
         table.rowHeight = itemHeight
@@ -524,7 +580,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id))
             column.headerCell = GatewayColumnHeader(textCell: title)
             column.width = width
-            column.minWidth = min(width, 60)
+            column.minWidth = width
             table.addTableColumn(column)
         }
     }
@@ -626,7 +682,7 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         } else if snapshot["can_delete_revoked_keys"] as? Bool == true {
             buttons.append(rowAction("彻底删除", #selector(removeRowKey(_:)), key: key, danger: true))
         }
-        return cell(row(buttons + [NSView()], spacing: 3))
+        return cell(row([NSView()] + buttons, spacing: 3))
     }
 
     private func rowAction(_ title: String, _ action: Selector, key: [String: Any], danger: Bool = false) -> GatewayButton {
@@ -780,8 +836,8 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
                 args["expires_at"] = seconds as Any? ?? NSNull()
             }
             if let bindings = projectPicker.modifiedBindings {
-                guard bindings.allSatisfy({ !$0["project_id", default: ""].isEmpty && $0["directory", default: ""].hasPrefix("/") }) else {
-                    self.showNotice("请选择 CloudCLI 项目并填写 Mac 上 Code 环境的绝对路径。")
+                guard bindings.allSatisfy({ !$0["project_id", default: ""].isEmpty && $0["directory", default: ""].range(of: #"^(?:/|[A-Za-z]:[/\\])"#, options: .regularExpression) != nil }) else {
+                    self.showNotice("请选择 CloudCLI 项目并填写 Windows 或 Mac 的 Code 工作目录绝对路径。")
                     return
                 }
                 args["project_bindings"] = bindings
@@ -807,18 +863,25 @@ final class GatewayPanel: NSViewController, NSTableViewDataSource, NSTableViewDe
         enabled.action = #selector(updateReviewLanguage(_:))
         updateReviewLanguage(enabled)
         let languageSupported = settings["language_replacement"] is Bool
+        let answer = NSSwitch()
+        answer.state = settings["answer_translation"] as? Bool == true ? .on : .off
+        let answerSupported = settings["answer_translation"] is Bool
         var fields: [(String, NSView)] = [("审查模型", model), ("DeepSeek API Key", key), ("安全审查", enabled)]
         if languageSupported { fields.append(("语言替换", language)) }
-        let info = "开启审查后，本轮用户文字会发送给 DeepSeek Flash。开启语言替换后，通过审查的提示词会翻译成英文。"
+        if answerSupported { fields.append(("回答翻译", answer)) }
+        var info = "开启审查后，本轮用户文字会发送给 DeepSeek Flash。开启语言替换后，通过审查的提示词会翻译成英文。"
+        if answerSupported { info += "开启回答翻译后，回复中的英文正文会发送给上方模型翻译成中文。" }
         form("前置审查", fields, message: info) {
             let secret = key.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if enabled.state == .on && secret.isEmpty && !hasKey {
-                self.showNotice("请先填写 DeepSeek API Key，再开始审查。")
+            if (enabled.state == .on || answer.state == .on) && secret.isEmpty && !hasKey {
+                self.showNotice(enabled.state == .on ? "请先填写 DeepSeek API Key，再开始审查。"
+                                                      : "请先填写 DeepSeek API Key，再开启回答翻译。")
                 return
             }
             var args: [String: Any] = ["enabled": enabled.state == .on, "provider": "deepseek",
                                        "model": (settings["model"] as? String ?? "sonnet")]
             if languageSupported { args["language_replacement"] = language.state == .on }
+            if answerSupported { args["answer_translation"] = answer.state == .on }
             if !secret.isEmpty { args["deepseek_key"] = secret }
             self.mutate("set_prompt_review", args)
         }
@@ -982,6 +1045,10 @@ private final class GatewayKeyModelPicker: NSObject {
     private let scroll = NSScrollView()
     private let document = GatewayPageView()
     private let options = NSStackView()
+    private let content = NSStackView()
+    private lazy var listHeight = scroll.heightAnchor.constraint(equalToConstant: 1)
+    private let popoverWidth: CGFloat = 350
+    private let inset: CGFloat = 14
     private let status = NSTextField(wrappingLabelWithString: "")
     private let help = NSTextField(wrappingLabelWithString: "「Default」「Best」等自动选项由 CloudCLI 决定实际使用的模型。")
     private let retry = NSButton(title: "重试", target: nil, action: nil)
@@ -1018,24 +1085,25 @@ private final class GatewayKeyModelPicker: NSObject {
         for label in [status, help] {
             label.font = .systemFont(ofSize: SafeCodeType.small)
             label.textColor = GatewayStyle.muted
+            label.preferredMaxLayoutWidth = popoverWidth - 2 * inset
         }
         let controller = NSViewController()
-        controller.view = NSView(frame: NSRect(x: 0, y: 0, width: 350, height: 300))
+        controller.view = NSView(frame: NSRect(x: 0, y: 0, width: popoverWidth, height: 1))
         controller.view.wantsLayer = true
         controller.view.layer?.backgroundColor = GatewayStyle.surface.cgColor
-        let content = NSStackView(views: [mode, status, retry, scroll, help])
+        for view in [mode, status, retry, scroll, help] { content.addArrangedSubview(view) }
         content.orientation = .vertical
+        content.detachesHiddenViews = true
         content.alignment = .leading
         content.spacing = 8
         content.translatesAutoresizingMaskIntoConstraints = false
         controller.view.addSubview(content)
         NSLayoutConstraint.activate([
-            content.leadingAnchor.constraint(equalTo: controller.view.leadingAnchor, constant: 14),
-            content.trailingAnchor.constraint(equalTo: controller.view.trailingAnchor, constant: -14),
-            content.topAnchor.constraint(equalTo: controller.view.topAnchor, constant: 14),
-            content.bottomAnchor.constraint(lessThanOrEqualTo: controller.view.bottomAnchor, constant: -14),
+            content.leadingAnchor.constraint(equalTo: controller.view.leadingAnchor, constant: inset),
+            content.trailingAnchor.constraint(equalTo: controller.view.trailingAnchor, constant: -inset),
+            content.topAnchor.constraint(equalTo: controller.view.topAnchor, constant: inset),
             scroll.widthAnchor.constraint(equalTo: content.widthAnchor),
-            scroll.heightAnchor.constraint(equalToConstant: 154),
+            listHeight,
             help.widthAnchor.constraint(equalTo: content.widthAnchor),
             status.widthAnchor.constraint(equalTo: content.widthAnchor)
         ])
@@ -1051,28 +1119,27 @@ private final class GatewayKeyModelPicker: NSObject {
 
     @objc private func changeMode() {
         let limited = allowedModels != nil
-        scroll.isHidden = !limited
-        help.isHidden = false
         help.stringValue = limited ? "自动模型选项由 CloudCLI 解析为实际模型。" : "允许使用当前网关提供的所有模型。"
         if !limited {
+            scroll.isHidden = true
             status.isHidden = true
             retry.isHidden = true
+            fitPopover()
         } else if catalog.isEmpty {
             loadCatalog()
         } else {
             renderChoices()
         }
-        popover.contentSize = NSSize(width: 350, height: limited ? 300 : 83)
         updateSummary()
     }
 
     @objc private func loadCatalog() {
-        guard !loading else { return }
-        loading = true
         status.stringValue = "正在读取 CloudCLI 模型…"
         status.isHidden = false
         retry.isHidden = true
         renderChoices()
+        guard !loading else { return }
+        loading = true
         load { [weak self] result in
             guard let self else { return }
             self.loading = false
@@ -1093,9 +1160,8 @@ private final class GatewayKeyModelPicker: NSObject {
 
     private func renderChoices() {
         for option in options.arrangedSubviews { option.removeFromSuperview() }
-        let known = Set(catalog.compactMap { $0["id"] })
-        let entries = catalog + selected.subtracting(known).sorted().map { ["id": $0, "name": $0] }
-        for entry in entries {
+        // Keep existing permissions for IDs no longer offered in the CloudCLI catalog.
+        for entry in catalog {
             guard let id = entry["id"] else { continue }
             let name = entry["name"] ?? id
             let option = NSButton(checkboxWithTitle: name == id ? id : "\(name) · \(id)", target: self, action: #selector(toggle(_:)))
@@ -1110,9 +1176,21 @@ private final class GatewayKeyModelPicker: NSObject {
         options.edgeInsets = NSEdgeInsets(top: 6, left: 6, bottom: 6, right: 6)
         let size = options.fittingSize
         options.frame = NSRect(origin: .zero, size: size)
-        document.frame.size = NSSize(width: size.width, height: max(154, size.height))
+        document.frame.size = NSSize(width: size.width, height: size.height)
+        scroll.isHidden = options.arrangedSubviews.isEmpty
+        let requiredHeight = ceil(size.height) + 2
+        listHeight.constant = min(200, requiredHeight)
+        scroll.hasVerticalScroller = requiredHeight > listHeight.constant
         scroll.contentView.scroll(to: .zero)
         scroll.reflectScrolledClipView(scroll.contentView)
+        fitPopover()
+    }
+
+    private func fitPopover() {
+        let visible = content.arrangedSubviews.filter { !$0.isHidden }
+        let height = visible.reduce(CGFloat.zero) { $0 + ($1 === scroll ? listHeight.constant : $1.fittingSize.height) }
+        let spacing = content.spacing * CGFloat(max(0, visible.count - 1))
+        popover.contentSize = NSSize(width: popoverWidth, height: ceil(height + spacing + 2 * inset))
     }
 
     @objc private func toggle(_ option: NSButton) {
@@ -1177,7 +1255,7 @@ private final class GatewayKeyProjectPicker: NSObject {
         let header = NSStackView(views: [title, NSView(), count])
         header.alignment = .centerY
         count.setContentHuggingPriority(.required, for: .horizontal)
-        let help = NSTextField(wrappingLabelWithString: "在 Mac 的 Code 中选择对应目录，新对话会进入绑定的网页项目。")
+        let help = NSTextField(wrappingLabelWithString: "在 Windows 或 Mac 的 Code 中选择对应目录，新对话会进入绑定的网页项目。")
         for label in [status, help] {
             label.font = .systemFont(ofSize: SafeCodeType.small)
             label.textColor = GatewayStyle.muted
@@ -1254,8 +1332,8 @@ private final class GatewayKeyProjectPicker: NSObject {
         populate(choice, id: binding["project_id"] ?? "", name: binding["name"])
         let location = GatewayStyle.label("", color: GatewayStyle.muted, size: SafeCodeType.small)
         let directory = NSTextField(string: binding["directory"] ?? "")
-        directory.placeholderString = "/Users/用户名/项目目录"
-        directory.setAccessibilityLabel("Mac 上的 Code 工作目录")
+        directory.placeholderString = "D:/项目目录 或 /Users/用户名/项目目录"
+        directory.setAccessibilityLabel("桌面 Code 工作目录")
         directory.toolTip = binding["directory"]
         let remove = GatewayButton("移除", kind: .dangerLink, target: self, action: #selector(removeBinding(_:)))
         let remoteColumn = NSStackView(views: [choice, location])
@@ -1264,7 +1342,7 @@ private final class GatewayKeyProjectPicker: NSObject {
         remoteColumn.spacing = 2
         remoteColumn.widthAnchor.constraint(equalToConstant: 164).isActive = true
         for view in [choice, location] { view.widthAnchor.constraint(equalTo: remoteColumn.widthAnchor).isActive = true }
-        let localLabel = GatewayStyle.label("Mac 工作目录", color: GatewayStyle.muted, size: SafeCodeType.small)
+        let localLabel = GatewayStyle.label("桌面工作目录", color: GatewayStyle.muted, size: SafeCodeType.small)
         let localColumn = NSStackView(views: [localLabel, directory])
         localColumn.orientation = .vertical
         localColumn.alignment = .leading

@@ -74,13 +74,16 @@ internal sealed class MacDeviceTunnel : IAsyncDisposable
             new { action = "prepare", accepted = true, hostname = Environment.MachineName }, ct);
         var device = response.Deserialize<DeviceBinding>(new JsonSerializerOptions(JsonSerializerDefaults.Web))
             ?? throw new IOException("网关返回的设备信息无效。");
-        if (!Regex.IsMatch(device.DeviceId, @"\A[a-f0-9]{20}\z") ||
-            !Regex.IsMatch(device.DeviceProof, @"\A[A-Za-z0-9_-]{43}\z") ||
-            device.Alias != "mac-" + device.DeviceId || device.Port is < 1024 or > 65535 ||
-            !Regex.IsMatch(device.PublicKey, @"\Assh-ed25519 [A-Za-z0-9+/=]{40,128}\z"))
+        if (!IsDeviceBinding(device))
             throw new IOException("网关返回的设备信息无效。");
         return device;
     }
+
+    internal static bool IsDeviceBinding(DeviceBinding device) =>
+        Regex.IsMatch(device.DeviceId, @"\A[a-f0-9]{20}\z") &&
+        Regex.IsMatch(device.DeviceProof, @"\A[A-Za-z0-9_-]{43}\z") &&
+        device.Alias == "mac-" + device.DeviceId && device.Port is >= 1024 and <= 65535 &&
+        Regex.IsMatch(device.PublicKey, @"\Assh-ed25519 [A-Za-z0-9+/=]{40,128}\z");
 
     private async Task StartAsync(int sshPort, string dataDirectory, CancellationToken ct)
     {
@@ -88,7 +91,6 @@ internal sealed class MacDeviceTunnel : IAsyncDisposable
         var info = new FileInfo(binary);
         if (!info.Exists || info.LinkTarget != null)
             throw new IOException("当前安装包未包含有效的 Mac FRP 组件。");
-        await RenewAsync(ct);
         listener.Start(2);
         relay = RelayAsync(lifetime.Token);
         var localPort = ((IPEndPoint)listener.LocalEndpoint).Port;

@@ -46,12 +46,21 @@ def route():
     return {'tokens':tokens,'dev':data.get('dev',''),'source':data.get('prefsrc','')}
 
 def existing_table():
-    p=run(['nft','-j','list','table','inet',TABLE],False)
-    if p.returncode:return None
-    objects=json.loads(p.stdout).get('nftables',[])
-    table=next((x['table'] for x in objects if 'table' in x),{})
-    if table.get('comment')!=MARKER:raise PolicyError('operation_failed','同名防火墙表并非本软件创建，拒绝覆盖。')
-    return run(['nft','list','table','inet',TABLE]).stdout
+    result=run(['nft','list','table','inet',TABLE],False)
+    if result.returncode:
+        listing=json.loads(run(['nft','-j','list','tables','inet']).stdout)['nftables']
+        if not any(row.get('table',{}).get('name')==TABLE for row in listing):
+            return None
+        raise PolicyError('operation_failed','无法读取同名防火墙表，已停止更改。')
+
+    # Ubuntu 22.04 的 nftables 1.0.2 在 JSON 中省略表注释。使用同一份文本核对表头并留作回退快照。
+    # nft 可在表注释前输出 flags；遇到链、集合或规则时结束表头检查。
+    lines=iter(line.strip() for line in result.stdout.splitlines() if line.strip())
+    header=next(lines,'')
+    first_statement=next((line for line in lines if not line.startswith('flags ')),'')
+    if header!=f'table inet {TABLE} {{' or first_statement!=f'comment "{MARKER}"':
+        raise PolicyError('operation_failed','同名防火墙表并非本软件创建，拒绝覆盖。')
+    return result.stdout
 
 def rules(policy):
     ingress=str(ipaddress.IPv4Address(policy['ingressIp']));egress=str(ipaddress.IPv4Address(policy['egressIp']));port=int(policy['sshPort'])

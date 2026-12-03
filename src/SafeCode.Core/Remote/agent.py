@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Safe Code Debian 13 部署端。仅由客户端显式请求运行；不包含服务凭据。"""
-import base64,contextlib,fcntl,hashlib,ipaddress,json,os,pwd,re,secrets,shlex,shutil,socket,subprocess,sys,time,tempfile,urllib.request
+import base64,contextlib,fcntl,hashlib,ipaddress,json,os,pwd,re,secrets,shlex,shutil,socket,ssl,subprocess,sys,time,tempfile,urllib.request
 import xml.etree.ElementTree as ET
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 for _sbin in ['/usr/local/sbin','/usr/local/bin','/usr/sbin','/usr/bin','/sbin','/bin']:
     if _sbin not in os.environ.get('PATH','').split(':'):
@@ -194,6 +195,18 @@ target=base/relative;operation=request['operation']
 checked=target.parent.resolve() if operation in ['alias','check_alias','remove_alias'] else target.resolve()
 if not checked.is_relative_to(base):raise ValueError('用户配置路径指向主目录之外，已拒绝操作。')
 os.umask(0o077)
+if operation=='gateway_cleanup':
+    import shutil
+    for path in request['paths']:
+        item=base/path
+        if not item.is_relative_to(base) or '..' in item.parts or item.resolve()!=item:
+            raise ValueError('检测到重定向的数据路径，已停止清理。')
+        if item.exists():
+            if item.is_dir():shutil.rmtree(item)
+            else:item.unlink()
+        if item.exists() or item.is_symlink():
+            raise ValueError('服务数据未能删除，请重试彻底卸载。')
+    sys.exit(0)
 if operation=='mkdir':
     if not target.parent.is_dir():raise ValueError('上级文件夹不存在，请重新选择。')
     try:target.mkdir(mode=0o700)
@@ -640,8 +653,7 @@ def inspect():
     info=os_info();a=read_config() if os.geteuid()==0 else None
     account_ok=bool(a and run(['id',a['username']],False).returncode==0)
     h=Path(pwd.getpwnam(a['username']).pw_dir) if account_ok else Path('/home/workspace')
-    xrdp=Path('/etc/xrdp/xrdp.ini')
-    loopback=xrdp.exists() and 'port=tcp://127.0.0.1:3389' in xrdp.read_text()
+    desktop_listener=XRDP_CONFIG.is_file() and bool(xrdp_desktop_addresses(xrdp_port_settings(XRDP_CONFIG.read_text())))
     locale_state=STATE/'localization.json'
     system_locale=read_system_locale()
     localized=False
@@ -655,7 +667,7 @@ def inspect():
     statuses={
       'account':account_ok and bool(a.get('hostname')) and a['hostname']==os.uname().nodename,
       'localization':localized,
-      'desktop':package_installed('xfce4-session') and package_installed('xorgxrdp') and active('xrdp') and loopback,
+      'desktop':package_installed('xfce4-session') and package_installed('xorgxrdp') and desktop_listener and active('xrdp') and active('xrdp-sesman'),
       'chrome':bool(version('/usr/bin/google-chrome-stable')),
       'input':pinyin and (h/INPUT_AUTOSTART).exists(),
       'claude':'Claude Code' in version(h/'.local/bin/claude'),
@@ -1001,19 +1013,240 @@ def setup_desktop(options):
     new,count=re.subn(r'(?m)^port=(?:3389|tcp://[^\n]+:3389)\s*$', 'port=tcp://127.0.0.1:3389',text,count=1)
     if count!=1:raise RuntimeError('无法安全识别 xrdp 监听设置，未修改配置。')
     if not (STATE/'backup-xrdp.ini').exists():write(STATE/'backup-xrdp.ini',text,0o600)
-    write(config,new)
-    config=Path('/etc/xrdp/sesman.ini');text=config.read_text()
+    changed=new!=text
+    if changed:write(config,new)
+    config=Path('/etc/xrdp/sesman.ini');original=config.read_text();text=original
     if not (STATE/'backup-sesman.ini').exists():write(STATE/'backup-sesman.ini',text,0o600)
     for key,value in {'AllowRootLogin':'false','MaxSessions':'1','KillDisconnected':'false','DisconnectedTimeLimit':'0','IdleTimeLimit':'0'}.items():
         text=re.sub(r'(?m)^'+key+r'=.*$',key+'='+value,text)
-    write(config,text)
+    if text!=original:
+        write(config,text)
+        changed=True
     run(['usermod','-aG','ssl-cert','xrdp'])
     requested=(options or {}).get('desktopScale')
+    if requested is None:
+        requested=(options or {}).get('scale')
     scale=requested if isinstance(requested,int) and not isinstance(requested,bool) and requested in VALID_DESKTOP_SCALES else read_desktop_scale()
     apply_desktop_scale(scale,live=False)
-    run(['systemctl','enable','xrdp']);run(['systemctl','restart','xrdp-sesman'],False);run(['systemctl','restart','xrdp'])
-    if not active('xrdp'):raise RuntimeError('xrdp 启动失败，请检查系统日志。')
+    run(['systemctl','enable','xrdp']);run(['systemctl','start','xrdp-sesman'])
+    if changed or not healthy_private_desktop_listener():
+        run(['systemctl','restart','xrdp'])
+    require_desktop_services()
     log('XFCE 与 xrdp 已就绪。RDP 仅监听回环地址，通过 SSH 连接。')
+
+RDP_PORT=3389
+RDP_LOOPBACK='tcp://127.0.0.1:3389'
+RDP_PUBLIC_MARKER='; Safe Code public RDP\n'
+
+XRDP_CONFIG=Path('/etc/xrdp/xrdp.ini')
+
+def healthy_private_desktop_listener():
+    if not active('xrdp'):
+        return False
+    try:
+        sockets=run(['ss','-Hltnp',f'sport = :{RDP_PORT}'],timeout=5).stdout.splitlines()
+        if len(sockets)!=1:
+            return False
+        fields=sockets[0].split()
+        if len(fields)<6 or fields[3]!=f'127.0.0.1:{RDP_PORT}' or '("xrdp",' not in fields[5]:
+            return False
+        desktop_tls_fingerprint('127.0.0.1')
+        return True
+    except (OSError,RuntimeError,subprocess.TimeoutExpired):
+        return False
+
+def xrdp_global_section(text):
+    return re.search(r'(?ims)^\[Globals\][ \t]*\n(.*?)(?=^\[|\Z)',text)
+
+def xrdp_port_settings(text):
+    section=xrdp_global_section(text)
+    if not section:
+        return set()
+    values=re.findall(r'(?mi)^\s*port[ \t]*=[ \t]*([^\n;#]+)',section[1])
+    return set(re.split(r'[,\s]+',values[0].strip())) if len(values)==1 else set()
+
+def xrdp_desktop_addresses(ports):
+    addresses=set()
+    for port in ports:
+        if port==str(RDP_PORT):
+            addresses.add('0.0.0.0')
+            continue
+        match=re.fullmatch(r'tcp://([0-9.]+):'+str(RDP_PORT),port)
+        if match:
+            try:addresses.add(str(ipaddress.IPv4Address(match[1])))
+            except ValueError:continue
+    return addresses
+
+def public_desktop_address(host, observed_egress):
+    import network
+    assigned={ipaddress.IPv4Address(address) for address in network.assigned()}
+    public={address for address in assigned if address.is_global}
+    try:
+        candidates={ipaddress.IPv4Address(entry[4][0])
+                    for entry in socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)}
+    except socket.gaierror:
+        candidates=set()
+    matches=public & candidates
+    if len(matches)==1:
+        address=str(next(iter(matches)))
+        return address,address
+    if len(public)==1:
+        address=str(next(iter(public)))
+        return address,address
+    if not public and observed_egress:
+        # For a NAT host, use its SSH public address only when the server also observes it.
+        egress=ipaddress.IPv4Address(observed_egress)
+        if egress.is_global and egress in candidates:
+            routes=json.loads(run(['ip','-j','-4','route','get',str(egress)],timeout=5).stdout)
+            if routes and routes[0].get('prefsrc'):
+                source=ipaddress.IPv4Address(routes[0]['prefsrc'])
+                if source in assigned:
+                    return str(egress),str(source)
+    raise RuntimeError('无法确认服务器的公网 IPv4。请用服务器的公网 SSH 地址连接后重试。')
+
+def public_desktop_config(text, listen):
+    section=xrdp_global_section(text)
+    if not section:
+        raise RuntimeError('无法识别 xrdp 的全局配置。')
+    settings=section[1]
+    port_lines=list(re.finditer(r'(?m)^(?P<marker>; Safe Code public RDP\n)?port=(?P<value>[^\n]+)$',settings))
+    if len(port_lines)!=1:
+        raise RuntimeError('无法识别 xrdp 的监听设置。')
+    port=port_lines[0]
+    private_port=port['value'].strip()==RDP_LOOPBACK
+    managed_port=port['marker'] and re.fullmatch(r'tcp://127\.0\.0\.1:3389 tcp://[0-9.]+:3389',port['value'])
+    if not private_port and not managed_port:
+        raise RuntimeError('xrdp 已使用自定义监听配置，请由管理员确认端口。')
+    previous=port['value'].split()[-1].removeprefix('tcp://').removesuffix(':3389') if managed_port else None
+    settings=settings[:port.start()]+f'{RDP_PUBLIC_MARKER}port={RDP_LOOPBACK} tcp://{listen}:{RDP_PORT}'+settings[port.end():]
+    settings,count=re.subn(r'(?mi)^security_layer=[^\n]+$', 'security_layer=tls', settings)
+    if count!=1:
+        raise RuntimeError('无法识别 xrdp 的 TLS 配置。')
+    return text[:section.start(1)]+settings+text[section.end(1):],previous
+
+def desktop_tls_fingerprint(address):
+    def read_exact(stream, size):
+        result=b''
+        while len(result)<size:
+            part=stream.recv(size-len(result))
+            if not part:
+                raise OSError('RDP 握手提前结束。')
+            result+=part
+        return result
+    context=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname=False
+    context.verify_mode=ssl.CERT_NONE
+    with socket.create_connection((address,RDP_PORT), timeout=4) as connection:
+        connection.sendall(bytes.fromhex('030000130ee000000000000100080001000000'))
+        header=read_exact(connection,11)
+        negotiation=read_exact(connection,8) if header[:4]==bytes.fromhex('03000013') else b''
+        if header[5]!=0xd0 or negotiation[:1]!=b'\x02' or negotiation[2:]!=bytes.fromhex('080001000000'):
+            raise OSError('xrdp 未协商 TLS。')
+        with context.wrap_socket(connection) as tls:
+            return hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()
+
+def public_desktop_fingerprint(listen, *, loopback_fallback=False, restarting=False):
+    try:
+        attempts=5 if restarting else 1
+        for attempt in range(attempts):
+            try:
+                return desktop_tls_fingerprint(listen)
+            except ConnectionRefusedError:
+                if attempt+1<attempts:
+                    time.sleep(.5)
+                    continue
+                if loopback_fallback and listen!='127.0.0.1':
+                    return desktop_tls_fingerprint('127.0.0.1')
+                raise
+    except ConnectionRefusedError as error:
+        raise OperationError('rdp_listener_unreachable',
+                             '服务器拒绝了远程桌面连接。请检查 xrdp 是否在服务器上监听 TCP 3389。') from error
+    except TimeoutError as error:
+        raise OperationError('rdp_probe_timeout', '检查服务器上的远程桌面时超时，请检查 xrdp 的监听和 TLS 设置。') from error
+    except OSError as error:
+        raise OperationError('rdp_tls_check_failed', '无法校验服务器上的远程桌面证书，请检查 xrdp 的监听和 TLS 设置。') from error
+
+def public_desktop_endpoint(public, credentials):
+    username=credentials.get('username','')
+    if not isinstance(username,str) or any(char in username for char in '\r\n\0'):
+        raise RuntimeError('工作用户记录中的用户名无效。')
+    return {'ip':public,'port':RDP_PORT,'username':username}
+
+def read_public_desktop_credentials(options):
+    public,_=public_desktop_address(options.get('host',''),options.get('observedEgress',''))
+    credentials=read_config() or {}
+    return {**public_desktop_endpoint(public,credentials),'password':credentials.get('password') or None}
+
+def require_desktop_services():
+    if not active('xrdp'):
+        raise RuntimeError('请先安装虚拟桌面并启动 xrdp。')
+    if not active('xrdp-sesman'):
+        raise RuntimeError('远程桌面会话服务 xrdp-sesman 未运行，无法登录桌面。请在服务器上检查该服务。')
+
+def read_public_desktop(options):
+    require_desktop_services()
+    config=XRDP_CONFIG.read_text()
+    ports=xrdp_port_settings(config)
+    if ports=={RDP_LOOPBACK}:
+        return None
+    addresses=xrdp_desktop_addresses(ports)
+    if not addresses:
+        raise RuntimeError('无法识别 xrdp 的 IPv4 监听设置。')
+    public,listen=public_desktop_address(options.get('host',''),options.get('observedEgress',''))
+    if listen in addresses or '0.0.0.0' in addresses:
+        # Probe the local address corresponding to the external route, even on NAT hosts.
+        fingerprint=public_desktop_fingerprint(listen,loopback_fallback=bool(addresses & {'127.0.0.1','0.0.0.0'}))
+        return {**public_desktop_endpoint(public,read_config() or {}),'certificateFingerprint':fingerprint}
+    # Only our own previously configured listeners may be rebound automatically.
+    public_desktop_config(config,listen)
+    return None
+
+def prepare_public_desktop(options):
+    endpoint=read_public_desktop(options)
+    if endpoint is not None:
+        return endpoint
+    secure_root_directory(STATE,0o700)
+    with (STATE/'install.lock').open('a') as lock:
+        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:raise OperationError('deployment_busy','另一个部署正在运行，请等待完成。')
+        endpoint=read_public_desktop(options)
+        return endpoint if endpoint is not None else setup_public_desktop(options)
+
+def setup_public_desktop(options):
+    credentials=account()
+    require_desktop_services()
+    sesman=Path('/etc/xrdp/sesman.ini').read_text()
+    if not re.search(r'(?mi)^AllowRootLogin[ \t]*=[ \t]*false[ \t]*$',sesman):
+        raise RuntimeError('请先在 xrdp 中禁止 root 登录。')
+    public,listen=public_desktop_address(options.get('host',''),options.get('observedEgress',''))
+    path=XRDP_CONFIG
+    original=path.read_text()
+    updated,previous=public_desktop_config(original,listen)
+    mode=path.stat().st_mode & 0o777
+    try:
+        if updated!=original:
+            backup=STATE/'backup-xrdp-public.ini'
+            if not backup.exists():
+                write(backup,original,0o600)
+            write(path,updated,mode)
+            run(['systemctl','restart','xrdp'],timeout=20)
+        fingerprint=public_desktop_fingerprint(listen,restarting=updated!=original)
+        if shutil.which('ufw'):
+            status=run(['ufw','status'],env={**os.environ,'LC_ALL':'C'},timeout=8).stdout
+            if status.startswith('Status: active'):
+                rule=['proto','tcp','to',listen,'port',str(RDP_PORT),'comment','Safe Code public RDP']
+                run(['ufw','allow',*rule],timeout=10)
+                if previous and previous!=listen and any(
+                    row.startswith(f'{previous} {RDP_PORT}/tcp ') and '# Safe Code public RDP' in row
+                    for row in status.splitlines()
+                ):
+                    run(['ufw','--force','delete','allow','proto','tcp','to',previous,'port',str(RDP_PORT)],False,timeout=10)
+    except Exception:
+        if updated!=original:
+            write(path,original,mode)
+            run(['systemctl','restart','xrdp'],False,timeout=20)
+        raise
+    return {**public_desktop_endpoint(public,credentials),'certificateFingerprint':fingerprint}
 
 def setup_chrome(options):
     account()
@@ -1215,6 +1448,23 @@ def setup_cloud_onboarding(options):
     sync_cloud_mount_projects()
     return report
 
+def wait_for_cloudcli_start(port=3001):
+    deadline=time.monotonic()+30
+    while time.monotonic()<deadline:
+        with contextlib.closing(HTTPConnection('127.0.0.1',port,timeout=2)) as connection:
+            try:
+                connection.request('GET','/api/auth/status')
+                with connection.getresponse() as response:
+                    if response.status==200 and type(json.loads(response.read(16384)).get('needsSetup')) is bool:
+                        return
+            except (OSError,HTTPException,ValueError,AttributeError):
+                pass
+        if not active('safe-code-cloudcli'):
+            raise RuntimeError('CloudCLI 启动失败，请检查专属服务日志。')
+        time.sleep(.5)
+    raise RuntimeError('CloudCLI 已启动，但本机授权接口未就绪。请检查 CloudCLI 服务日志后重试。')
+
+
 def setup_cloud(options):
     secure_root_directory('/mnt/safe-code',0o755)
     a=account();apt(['curl','xz-utils','ca-certificates','git'])
@@ -1244,8 +1494,7 @@ def setup_cloud(options):
     write(path,unit)
     run(['systemctl','daemon-reload']);run(['systemctl','enable','--now','safe-code-cloudcli'])
     if changed:run(['systemctl','restart','safe-code-cloudcli'])
-    time.sleep(3)
-    if not active('safe-code-cloudcli'):raise RuntimeError('CloudCLI 启动失败，请检查专属服务日志。')
+    wait_for_cloudcli_start()
     setup_cloud_onboarding(options)
     log('CloudCLI 已就绪。首次创建网页账户后可直接进入主界面，Claude 账号授权由本人完成。')
 
@@ -1479,7 +1728,7 @@ def safe_code_api(options):
     multi = action in ('multi.list', 'multi.inspect', 'multi.create', 'multi.claim', 'multi.remove')
     remote = 'gateway_target' in options
     if action not in ('list','usage','issue','update','unbind','revoke','delete','settings','set_port','set_origin','set_concurrency','public_status','enable_public','refresh_subscription','install',
-                      'ticket_endpoint','key_host_reuse','bind_ssh_device','model_catalog','project_catalog','set_prompt_review','set_key_queue','repair','repair_cloudcli_login') and not multi:
+                      'ticket_endpoint','key_host_reuse','bind_ssh_device','model_catalog','project_catalog','set_prompt_review','set_key_queue','repair','cleanup','repair_cloudcli_login','cloudcli_login') and not multi:
         raise RuntimeError('未知 Safe Code API 管理操作。')
     entry=pwd.getpwnam(account()['username'])
     if entry.pw_uid==0:raise RuntimeError('工作账户不能是 root。')
@@ -1494,13 +1743,17 @@ def safe_code_api(options):
             raise RuntimeError('不支持此远程网关操作。')
         if not script.is_file():
             raise RuntimeError('当前 VPS 尚未安装 Safe Code API 管理服务。')
-        return safe_code_api_admin(command, options, timeout=27)
+        return safe_code_api_admin(command, options, timeout=66 if remote and action == 'issue' else 27)
     if action=='install':
         return install_safe_code_api(entry, command, options, work_python)
     if action=='repair':
         return repair_safe_code_api(entry, command, options, work_python)
+    if action=='cleanup':
+        return cleanup_safe_code_api(entry, command, options)
     if action=='repair_cloudcli_login':
-        return repaired_cloudcli_login(work_python, options.get('port'))
+        return read_cloudcli_login(work_python, options.get('port') or 0)
+    if action=='cloudcli_login':
+        return read_cloudcli_login(work_python)
     if not script.is_file():
         if action=='public_status':
             return {'installed':False,'enabled':False,
@@ -1611,6 +1864,135 @@ def installed_gateway_revision(path):
         match=re.search(rb'^GATEWAY_REVISION\s*=\s*(\d+)\s*$',stream.read(2*1024*1024),re.M)
     return int(match[1]) if match else None
 
+def cleanup_paths(paths):
+    mounts = [Path(re.sub(r'\\([0-7]{3})',lambda match:chr(int(match[1],8)), line.split()[4]))
+              for line in Path('/proc/self/mountinfo').read_text().splitlines()]
+    for path in paths:
+        if path.resolve()!=path or any(mount.is_relative_to(path) for mount in mounts):
+            raise RuntimeError('发现符号链接或挂载点，未清理 '+str(path)+'。')
+
+
+def cleanup_safe_code_api(entry, command, options):
+    if options.get('accepted') is not True or options.get('confirmation')!='delete_gateway_and_cloudcli':
+        raise ValueError('请再次确认彻底卸载网关和 CloudCLI。')
+    secure_root_directory(STATE,0o700)
+    with (STATE/'install.lock').open('a') as install_lock, (STATE/'desktop-api-port.lock').open('a') as port_lock:
+        try:
+            for lock in (install_lock,port_lock):fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise OperationError('deployment_busy','VPS 有部署或网关设置正在处理，请稍后再试。') from None
+        return remove_managed_gateway_and_cloudcli(entry,command)
+
+
+def remove_managed_gateway_and_cloudcli(entry, command):
+    work_home=Path(entry.pw_dir)
+    cloud=API_DIRECTORY.parent/'cloudcli'
+    devices=API_DIRECTORY.parent/'desktop-device'
+    state=work_home/API_STATE
+    cloud_state=work_home/'.local/state/safe-code-cloud'
+    cloud_default=work_home/'.cloudcli/auth.db'
+    cloud_database=cloud_state/'auth.db'
+    cleanup_paths([API_DIRECTORY,cloud,devices,API_UNIT,CLOUD_UNIT])
+    for directory in (API_DIRECTORY,cloud,devices):
+        if directory.exists():
+            info=directory.stat()
+            if not directory.is_dir() or info.st_uid!=0 or info.st_mode&0o022:
+                raise RuntimeError('服务程序目录归属异常，未清理 '+str(directory)+'。')
+    starts={
+        API_UNIT:(API_DIRECTORY,f'/usr/bin/python3 -B {API_DIRECTORY}/server.py --state {state} serve'),
+        CLOUD_UNIT:(work_home,f'{cloud.parent}/node/bin/node {cloud}/node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js'),
+    }
+    for unit,(directory,arguments) in starts.items():
+        loaded=run(['systemctl','show','-p','LoadState','--value',unit.name],check=False,timeout=8).stdout.strip()
+        if unit.exists():
+            managed_service(unit,directory,entry.pw_name,arguments)
+            for hook in ('ExecStartPre','ExecStartPost'):
+                if run(['systemctl','show','-p',hook,'--value',unit.name],timeout=8).stdout.strip():
+                    raise RuntimeError('服务 '+unit.name+' 有自定义启动钩子，未执行彻底卸载。')
+        elif loaded!='not-found':
+            raise RuntimeError('检测到其他安装管理的 '+unit.name+'，未卸载。')
+    if CLOUD_UNIT.exists():
+        environment=run(['systemctl','show','-p','Environment','--value',CLOUD_UNIT.name],timeout=8).stdout
+        cloud_env=dict(item.split('=',1) for item in shlex.split(environment) if '=' in item)
+        cloud_database=Path(cloud_env.get('DATABASE_PATH',str(cloud_default)))
+        environment_files=run(['systemctl','show','-p','EnvironmentFiles','--value',CLOUD_UNIT.name],timeout=8).stdout
+        if environment_files.strip() or cloud_env.get('HOME',str(work_home))!=str(work_home) or cloud_database not in (cloud_state/'auth.db',cloud_default):
+            raise RuntimeError('CloudCLI 使用自定义账号数据路径，未执行彻底卸载。')
+
+    # The provisioning manifest is root-owned and records the exact private service units.
+    device_units=[API_UNIT.with_name(name) for name in ('safe-code-desktop-frps.service','safe-code-desktop-device-auth.service')]
+    cleanup_paths(device_units)
+    manifest=devices/'managed.json'
+    saved={}
+    if manifest.exists() or manifest.is_symlink():
+        if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_uid!=0 or manifest.stat().st_mode&0o022:
+            raise RuntimeError('设备服务归属异常，未执行彻底卸载。')
+        saved=json.loads(manifest.read_text())
+        if saved.get('user')!=entry.pw_name or saved.get('state')!=str(state):
+            raise RuntimeError('设备服务属于另一个工作账户，未执行彻底卸载。')
+    for unit in device_units:
+        loaded=run(['systemctl','show','-p','LoadState','--value',unit.name],check=False,timeout=8).stdout.strip()
+        if unit.exists():
+            fragment=run(['systemctl','show','-p','FragmentPath','--value',unit.name],timeout=8).stdout.strip()
+            if (fragment!=str(unit) or not unit.is_file() or unit.stat().st_uid!=0 or unit.stat().st_mode&0o022
+                or unit.read_text()!=saved.get('units',{}).get(unit.name)):
+                raise RuntimeError('无法确认 '+unit.name+' 的归属，未执行彻底卸载。')
+        elif loaded!='not-found':
+            raise RuntimeError('检测到其他安装管理的 '+unit.name+'，未卸载。')
+
+    units=[API_UNIT,*device_units,CLOUD_UNIT]
+    overrides=[unit.with_name(unit.name+'.d') for unit in units]
+    cleanup_paths(overrides)
+    for directory in overrides:
+        if directory.exists():
+            info=directory.stat()
+            if not directory.is_dir() or info.st_uid!=0 or info.st_mode&0o022:
+                raise RuntimeError('服务覆写目录归属异常，未执行彻底卸载。')
+            if directory.name in {unit.name+'.d' for unit in device_units} and any(directory.iterdir()):
+                raise RuntimeError('设备服务具有自定义覆写，未执行彻底卸载。')
+
+    paths=[state,cloud_state,work_home/'.ssh/safe-code-devices']
+    config=work_home/'.config/safe-code'
+    paths.extend(config/name for name in ('cloudcli-gateway.json','cloudcli-gateway-onboarding.json','cloudcli-gateway.lock'))
+    # A separate stock CloudCLI can own its default database in the same home.
+    if cloud_database==cloud_default or not any(cloud_default.with_name('auth.db'+suffix).exists() for suffix in ('','-wal','-shm','-journal')):
+        paths.append(cloud_default.parent)
+    cleanup_paths(paths)
+    if active(API_UNIT.name):
+        try:
+            settings=safe_code_api_admin(command,{'action':'settings'},timeout=3)
+        except (RuntimeError,subprocess.TimeoutExpired):
+            settings={}  # The destructive recovery also supports a broken admin socket.
+        if settings.get('busy'):
+            raise RuntimeError('网关还有运行中或排队的请求，请等任务完成后再卸载。')
+
+    log('正在停止网关、CloudCLI 和专用设备服务…')
+    for unit in units:
+        if unit.exists():
+            run(['systemctl','disable','--now',unit.name],timeout=30)
+        if active(unit.name):
+            raise RuntimeError('未能停止 '+unit.name+'，请重试彻底卸载。')
+    log('正在删除受管的账号、网关凭据和程序文件…')
+    user_files('gateway_cleanup', '.',paths=[str(path.relative_to(work_home)) for path in paths])
+    # Keep the ownership manifest until the private units have been removed.
+    for directory in overrides:
+        if directory.exists():
+            shutil.rmtree(directory)
+    for unit in units:
+        if unit.exists():
+            run(['systemctl','reset-failed',unit.name],check=False,timeout=8)
+            unit.unlink()
+    run(['systemctl','daemon-reload'],timeout=15)
+    for directory in (API_DIRECTORY,cloud,devices):
+        if directory.exists():
+            shutil.rmtree(directory)
+    for unit in units:
+        state_after=run(['systemctl','show','-p','LoadState','--value',unit.name],check=False,timeout=8)
+        if state_after.stdout.strip()!='not-found':
+            raise RuntimeError('服务 '+unit.name+' 仍存在，请检查服务器后重试。')
+    return {'installed':False,'enabled':False,'cloudcliConfigured':False,'cloudcliUninstalled':True}
+
+
 def stage_cloudcli_repair(cloud, staged):
     node_root=API_DIRECTORY.parent/'node'
     npm=node_root/'bin/npm'
@@ -1687,40 +2069,71 @@ def repair_safe_code_api(entry, command, options, work_python):
 
 # Use the installed Safe Code module under the work account so the same private-file and
 # credential checks apply. Print only the outcome and the verified web login over SSH.
-REPAIRED_CLOUDCLI_LOGIN = r"""
+CLOUDCLI_LOGIN_QUERY = r"""
+from http.client import HTTPConnection, HTTPException
 import json
 import sys
 
 sys.path.insert(0, sys.argv[1])
-from desktop_gateway import GatewayError, cloudcli_web_login, load_cloudcli_config
 
 
-def read_login(port):
-    config = load_cloudcli_config()
-    login = config['desktopQuestions'] if config and config['port'] == port else None
-    if not login or 'password' not in login:
-        return {'state': 'unavailable'}
+def registration_status(port):
+    connection = HTTPConnection('127.0.0.1', port, timeout=2)
     try:
-        cloudcli_web_login(port, login)
+        connection.request('GET', '/api/auth/status')
+        with connection.getresponse() as response:
+            if response.status == 200:
+                status = json.loads(response.read(16384))
+                if isinstance(status, dict) and type(status.get('needsSetup')) is bool:
+                    return {'state': 'needs_setup' if status['needsSetup'] else 'account_exists'}
+    except (OSError, HTTPException, ValueError):
+        pass
+    finally:
+        connection.close()
+    return {'state': 'unavailable'}
+
+
+def read_login(expected_port):
+    try:
+        from desktop_gateway import GatewayError, cloudcli_web_login, load_cloudcli_config
+    except ModuleNotFoundError as error:
+        if error.name != 'desktop_gateway':
+            raise
+        # CloudCLI can be installed before the SafeCode API gateway.
+        return registration_status(expected_port or 3001)
+    try:
+        config = load_cloudcli_config()
+    except GatewayError:
+        return {'state': 'unavailable'}
+    if not config:
+        return registration_status(expected_port or 3001)
+    if expected_port is not None and config['port'] != expected_port:
+        return {'state': 'unavailable'}
+    login = config['desktopQuestions']
+    if not login or 'password' not in login:
+        return registration_status(config['port'])
+    try:
+        cloudcli_web_login(config['port'], login)
     except GatewayError:
         return {'state': 'unverified'}
     return {'state': 'verified', **login}
 
 
-try:
-    print(json.dumps(read_login(int(sys.argv[2]))))
-except GatewayError:
-    print(json.dumps({'state': 'unavailable'}))
+print(json.dumps(read_login(int(sys.argv[2]) if len(sys.argv) > 2 else None)))
 """
 
 
-def repaired_cloudcli_login(work_python, port):
-    # Never write a credential response into a repair job's result or log files.
-    if JOB_DIR is not None or type(port) is not int or not 1 <= port <= 65535:
-        raise ValueError('CloudCLI 登录信息只能在重装完成后读取。')
+def read_cloudcli_login(work_python, expected_port=None):
+    # Credential responses must only travel through the foreground SSH channel.
+    if JOB_DIR is not None:
+        raise ValueError('CloudCLI 登录信息只能通过当前服务器连接查询。')
+    if expected_port is not None and (type(expected_port) is not int or not 1 <= expected_port <= 65535):
+        raise ValueError('CloudCLI 本机端口无效。')
+    command = [*work_python, '-IB', '-c', CLOUDCLI_LOGIN_QUERY, str(API_DIRECTORY)]
+    if expected_port is not None:
+        command.append(str(expected_port))
     try:
-        checked = run([*work_python, '-IB', '-c', REPAIRED_CLOUDCLI_LOGIN, str(API_DIRECTORY), str(port)],
-                      check=False, timeout=12)
+        checked = run(command, check=False, timeout=12)
         if checked.returncode == 0:
             return json.loads(checked.stdout)
     except (OSError, subprocess.TimeoutExpired, ValueError):
@@ -1797,7 +2210,10 @@ def replace_gateway_programs(entry, command, source, state, work_python, revisio
                 status=safe_code_api_admin(command,{'action':'public_status'},timeout=3)
                 if status.get('backend')=='cloudcli' and status.get('gatewayRevision')==revision:
                     log('网关重装完成，服务检查通过。')
-                    return {**status, 'cloudcliReinstalled': bool(cloud_install), **cloud_check}
+                    probe = run([*work_python,'-B',str(API_DIRECTORY/'configure_cloudcli.py'),
+                                 '--validate-gateway-key'],timeout=8)
+                    return {**status, 'cloudcliReinstalled': bool(cloud_install), **cloud_check,
+                            **json.loads(probe.stdout or '{}')}
             except (RuntimeError,subprocess.TimeoutExpired):
                 pass
             time.sleep(.5)
@@ -1851,16 +2267,26 @@ def install_safe_code_api(entry, command, options, work_python):
                 raise RuntimeError('无法确认现有 Safe Code API 服务归属，请检查 VPS 服务配置。')
         with tempfile.TemporaryDirectory(prefix='desktop-api-install-',dir=STATE) as folder:
             gateway_install_files(options,Path(folder))
+            previous_revision=installed_gateway_revision(API_DIRECTORY/'server.py')
+            candidate_revision=installed_gateway_revision(Path(folder)/'server.py')
+            if previous_revision is not None and (candidate_revision is None or candidate_revision<previous_revision):
+                raise ValueError('VPS 网关版本比客户端内置版本新，请先更新 Safe Code 客户端。')
             # Stage code under a root-owned directory and send credentials only over stdin.
-            credentials = options.get('cloudcli') or {}
-            if not isinstance(credentials,dict):
+            supplied = options.get('cloudcli') or {}
+            if not isinstance(supplied,dict) or not supplied.keys() <= {'apiKey','login'}:
+                raise ValueError('CloudCLI 授权信息格式无效。')
+            key = supplied.get('apiKey')
+            login = supplied.get('login')
+            if key is not None and (not isinstance(key,str) or len(key)>512):
                 raise ValueError('CloudCLI API Key 格式无效。')
-            key = credentials.get('apiKey')
-            if key is not None and not isinstance(key,str):
-                raise ValueError('CloudCLI API Key 格式无效。')
-            credentials = {'apiKey': key} if key else {}
+            if login is not None and (not isinstance(login,dict) or login.keys()!={'username','password'}
+                or any(not isinstance(value,str) or not 0<len(value)<=512 for value in login.values())):
+                raise ValueError('CloudCLI 网页用户名或密码格式无效。')
+            credentials = dict(supplied)
             if key:
                 REDACTIONS.append(key)
+            if login:
+                REDACTIONS.append(login['password'])
             with tempfile.TemporaryDirectory(prefix='safe-code-cloudcli-') as preflight:
                 path = Path(preflight)
                 path.chmod(0o755)
@@ -1869,52 +2295,73 @@ def install_safe_code_api(entry, command, options, work_python):
                     (path/name).chmod(0o644)
                 configure = [*work_python,'-B',str(path/'configure_cloudcli.py')]
                 config_path = work_home/'.config/safe-code/cloudcli-gateway.json'
-                if not config_path.is_file():
-                    probe = run([*configure,'--check-cloudcli'],check=False,timeout=8)
+                needs_websocket = bool(login)
+                if CLOUD_UNIT.is_file() or not config_path.is_file():
+                    if CLOUD_UNIT.is_file():
+                        environment = run(['systemctl','show','-p','Environment','--value',CLOUD_UNIT.name],timeout=8)
+                        match = re.search(r'(?:^|\s)SERVER_PORT=(\d+)(?=\s|$)', environment.stdout)
+                        if match and 1 <= int(match[1]) <= 65535:
+                            credentials['port'] = int(match[1])
+                    probe_command = [*configure,'--check-cloudcli',str(credentials.get('port',3001))]
+                    if CLOUD_UNIT.is_file() and not active(CLOUD_UNIT.name):
+                        run(['systemctl','start',CLOUD_UNIT.name],timeout=30)
+                    probe = run(probe_command,check=False,timeout=8)
                     if probe.returncode:
-                        if active('safe-code-cloudcli'):
-                            raise RuntimeError('CloudCLI 已运行，但本机授权接口不可用，请检查服务。')
-                        if Path('/etc/systemd/system/safe-code-cloudcli.service').is_file():
-                            run(['systemctl','start','safe-code-cloudcli'],timeout=30)
-                        else:
+                        if not CLOUD_UNIT.is_file() and not active(CLOUD_UNIT.name):
                             log('正在安装 CloudCLI…')
                             setup_cloud({})
                         for _ in range(6):
-                            probe = run([*configure,'--check-cloudcli'],check=False,timeout=8)
+                            probe = run(probe_command,check=False,timeout=8)
                             if not probe.returncode:
                                 break
                             time.sleep(1)
                         if probe.returncode:
-                            raise RuntimeError('CloudCLI 已启动，但本机授权接口尚未就绪。')
+                            raise RuntimeError('未能访问 CloudCLI 本机授权接口，请检查服务与监听端口。')
+                    credentials['allowRegister'] = CLOUD_UNIT.is_file()
                     pending = config_path.with_name('cloudcli-gateway-onboarding.json')
-                    if (not credentials and (json.loads(probe.stdout)['needsSetup'] or pending.is_file())
-                        and run([*work_python,'-I','-c','import websocket'],check=False,timeout=5).returncode):
-                        apt(['python3-websocket'])
-                checked = json.loads(run([*configure,'--prepare-public-gateway',str(work_home/API_STATE)],
+                    needs_websocket = needs_websocket or (not key and (json.loads(probe.stdout)['needsSetup'] or pending.is_file()))
+                if needs_websocket and run([*work_python,'-I','-c','import websocket'],check=False,timeout=5).returncode:
+                    apt(['python3-websocket'])
+                    run([*work_python,'-I','-c','import websocket'],timeout=5)
+                backup_args = []
+                if upgrading:
+                    rollback_dir = path/'rollback'
+                    rollback_dir.mkdir(mode=0o700)
+                    os.chown(rollback_dir,entry.pw_uid,entry.pw_gid)
+                    backup_args = [str(rollback_dir/'previous.json')]
+                checked = json.loads(run([*configure,'--prepare-public-gateway',str(work_home/API_STATE),*backup_args],
                     stdin=json.dumps(credentials),timeout=40).stdout)
                 if checked.get('error'):
                     raise ValueError(checked['error'])
                 if checked.get('cloudcliKeyRequired'):
-                    return {'cloudcliKeyRequired':True}
+                    return {'cloudcliKeyRequired':True, **({'cloudcliLoginRequired':True}
+                            if checked.get('cloudcliLoginRequired') else {})}
                 bind = checked['bind']
                 created = checked.get('created')
+                updated = checked.get('updated')
                 generated = checked.get('cloudcliAccount')
                 def rollback_config():
-                    if created:
+                    if updated:
+                        run([*configure,'--rollback-public-gateway',updated,*backup_args],timeout=8)
+                    elif created:
                         run([*configure,'--rollback-public-gateway',created],timeout=8)
                 def installed(state):
                     if generated:
                         REDACTIONS.append(generated['password'])
+                        state['cloudcliAccount'] = generated
+                    if checked.get('finishOnboarding'):
                         try:
                             run([*configure,'--finish-public-gateway'],check=False,timeout=8)
                         except (OSError,subprocess.TimeoutExpired):
                             pass
-                        state['cloudcliAccount'] = generated
                     return state
                 if upgrading:
-                    if existing.get('enabled') and safe_code_api_admin(command, {'action':'settings'}).get('busy'):
+                    try:
+                        if existing.get('enabled') and safe_code_api_admin(command, {'action':'settings'}).get('busy'):
+                            raise RuntimeError('网关还有请求正在处理，请等网关空闲后再升级。')
+                    except (OSError,RuntimeError,subprocess.TimeoutExpired):
                         rollback_config()
-                        raise RuntimeError('网关还有请求正在处理，请等网关空闲后再升级。')
+                        raise
                     return installed(upgrade_safe_code_api(command, Path(folder), rollback_config, entry))
                 try:
                     run(['/bin/bash',str(Path(folder)/'install.sh'),entry.pw_name,bind,'45143'],
@@ -2057,16 +2504,110 @@ def mount_client(options):
     if not re.fullmatch('[a-f0-9]{20}',client):raise OperationError('invalid_argument','挂载客户端标识无效。')
     return client
 
+def mount_holders(target):
+    """列出用 cwd 或文件描述符占用挂载点的进程；只有 root 能看到其他用户的进程。"""
+    root=os.path.realpath(target);found=[]
+    try:entries=list(Path('/proc').iterdir())
+    except OSError:return found
+    for entry in entries:
+        if not entry.name.isdigit() or int(entry.name)==os.getpid():continue
+        paths=[]
+        try:paths.append(os.readlink(entry/'cwd'))
+        except OSError:pass
+        try:
+            for handle in (entry/'fd').iterdir():
+                try:paths.append(os.readlink(handle))
+                except OSError:continue
+        except OSError:pass
+        hit=next((path for path in paths if path==root or path.startswith(root+'/') or path.startswith(root+' (deleted)')),None)
+        if hit is None:continue
+        try:name=(entry/'comm').read_text().strip()
+        except OSError:name='?'
+        found.append((int(entry.name),name,hit))
+    return found
+
+def mount_channel_alive(url):
+    """桌面端的 SSH 反向通道是否还在监听；通道已断时挂载不会再自行恢复。"""
+    match=re.match(r'http://127\.0\.0\.1:(\d+)/',url or '')
+    if not match:return False
+    port=match.group(1)
+    try:completed=run(['ss','-H','-lnt','sport = :'+port],check=False,timeout=10)
+    except (OSError,subprocess.TimeoutExpired):return False
+    return '127.0.0.1:'+port in (completed.stdout or '')
+
+def unmount_target(target,url=''):
+    target=str(target);detail='';hung=False
+    for attempt in range(3):
+        try:completed=subprocess.run(['umount',target],capture_output=True,text=True,timeout=45)
+        except subprocess.TimeoutExpired:hung=True;break
+        if not completed.returncode:return
+        detail=(completed.stderr or completed.stdout or '').strip()
+        if 'busy' not in detail.lower():raise RuntimeError('无法卸载目录 '+target+'：'+detail[-400:])
+        if attempt<2:time.sleep(0.5)
+    # 通道已断开或卸载卡死时内核不会再释放该挂载，惰性卸载并结束残留的 FUSE 服务。
+    if not hung and mount_channel_alive(url):
+        names='、'.join(str(pid)+' '+name for pid,name,path in mount_holders(target)[:6])
+        suffix=(('占用进程：'+names+'；') if names else '')+detail[-400:]
+        raise RuntimeError('无法卸载目录 '+target+'。若目录正在使用，请关闭占用它的文件或终端后重试。'+suffix)
+    log('文件通道已断开，强制释放目录：'+target)
+    released,forced_detail=force_unmount(target)
+    if not released:raise RuntimeError('无法卸载目录 '+target+'：'+(forced_detail or detail)[-400:])
+    stop_stale_davfs(target,url)
+
+def force_unmount(target):
+    """绕过 umount.<type> 助手直接脱开挂载：davfs2 的助手会忽略惰性标志，仍报 target is busy。"""
+    attempts=[['umount','-i','-l',target],['fusermount3','-u','-z',target],['fusermount','-u','-z',target],['umount','-i','-f',target]]
+    last=''
+    for command in attempts:
+        try:completed=subprocess.run(command,capture_output=True,text=True,timeout=45)
+        except (OSError,subprocess.TimeoutExpired) as error:last=str(error);continue
+        if not os.path.ismount(target):return True,last
+        last=(completed.stderr or completed.stdout or '').strip() or last
+    return not os.path.ismount(target),last
+
+def stop_stale_davfs(target,url=''):
+    """结束已脱开挂载点的残留 FUSE 服务，释放它占用的旧文件通道。"""
+    patterns=['mount\\.davfs.*'+re.escape(str(target))]+(['mount\\.davfs.*'+re.escape(str(url))] if url else [])
+    for pattern in patterns:
+        try:completed=subprocess.run(['pkill','-f',pattern],capture_output=True,text=True,timeout=15)
+        except (OSError,subprocess.TimeoutExpired):return
+        if completed.returncode==0:log('已结束残留的目录挂载服务：'+str(target));return
+
+def recorded_mounts(client,previous):
+    aliases=previous.get('aliases',[]);urls=previous.get('urls',[]);paths=previous.get('paths',[])
+    if not aliases and not paths:return []
+    targets=previous.get('targets')
+    if targets is None:
+        # Older complete records preserve order. Partial records need the saved project paths.
+        targets=paths if len(paths)==len(aliases) else mount_project_paths(client,aliases,{})[0]
+    if len(targets)!=len(aliases) or len(aliases)!=len(urls) or len(set(targets))!=len(targets) or not set(paths).issubset(targets):
+        raise OperationError('mount_target_invalid','挂载记录不完整，无法确认目录对应的文件通道。请检查现有挂载。')
+    return list(zip(aliases,targets,urls))
+
 def remove_mounts(options):
     client=mount_client(options);record=STATE/('mount-'+client+'.json')
     if not record.exists():return {'clientId':client,'paths':[]}
     previous=json.loads(record.read_text())
-    for target in reversed(previous.get('paths',[])):
-        if os.path.ismount(target):
-            log('同步并卸载目录：'+target)
-            completed=subprocess.run(['umount',target],capture_output=True,text=True,timeout=90)
-            if completed.returncode:raise RuntimeError('目录仍在使用，未关闭文件通道：'+target+'；'+completed.stderr[-400:])
-    for alias,destination in zip(previous.get('aliases',[]),previous.get('paths',[])):
+    rows=recorded_mounts(client,previous)
+    attempted=[]
+    try:
+        for _,target,url in reversed(rows):
+            if target in previous.get('paths',[]) and os.path.ismount(target):
+                log('同步并卸载目录：'+target)
+                attempted.append((target,url))
+                unmount_target(target,url)
+    except (OSError,RuntimeError,subprocess.TimeoutExpired) as error:
+        failed=[]
+        for target,url in reversed(attempted):
+            try:
+                if not os.path.ismount(target):
+                    owner=pwd.getpwnam(account()['username'])
+                    mount_davfs(target,url,STATE/('mount-'+client)/'davfs2.conf',owner.pw_uid,owner.pw_gid)
+            except Exception:
+                failed.append(target)
+        if failed:raise RuntimeError(str(error)+'；部分目录尚待恢复：'+'、'.join(failed)) from error
+        raise
+    for alias,destination,_ in rows:
         try:user_files('remove_alias',str(Path(alias).relative_to(home())),destination=destination)
         except Exception:log('用户已修改目录入口，保留该入口，不执行管理员删除。')
     secrets_file=SECRETS_PATH
@@ -2111,18 +2652,20 @@ def restore_mounts(client,previous,secret_lines):
     aliases=previous.get('aliases',[]);urls=previous.get('urls',[])
     if len(aliases)!=len(urls):return False
     record=STATE/('mount-'+client+'.json')
-    write(record,json.dumps({'paths':[],'urls':urls,'aliases':aliases}),0o600)
+    rows=recorded_mounts(client,previous)
+    targets=[target for _,target,_ in rows]
+    def save(paths):write(record,json.dumps({**previous,'paths':paths,'targets':targets}),0o600)
+    save([])
     write_mount_secrets(client,urls,extra=secret_lines)
     config=STATE/('mount-'+client)/'davfs2.conf'
     if not config.exists():return False
     entry=pwd.getpwnam(account()['username']);uid=entry.pw_uid;gid=entry.pw_gid
-    targets=previous.get('paths',[])
-    if len(targets)>len(aliases):return False
     mounted=[]
-    for target,url,alias in zip(targets,urls,aliases):
+    for alias,target,url in rows:
+        if target not in previous.get('paths',[]):continue
         target=Path(target);secure_root_directory(target,0o755)
         log('恢复原目录挂载：'+str(target));mount_davfs(str(target),url,config,uid,gid)
-        mounted.append(str(target));write(record,json.dumps({'paths':mounted,'urls':urls,'aliases':aliases}),0o600)
+        mounted.append(str(target));save(mounted)
         link_mount_alias(alias,str(target))
     return bool(mounted)
 
@@ -2146,7 +2689,9 @@ def apply_mounts(options,recover=False):
     aliases=[]
     previous_record=STATE/('mount-'+client+'.json')
     previous=json.loads(previous_record.read_text()) if previous_record.exists() else {}
-    previous_targets=dict(zip(previous.get('aliases',[]),previous.get('paths',[])))
+    reapply_missing=recover and not previous and options.get('reapplyIfMissing') is True
+    if reapply_missing:recover=False
+    previous_targets={alias:target for alias,target,_ in recorded_mounts(client,previous)}
     previous_secret_lines=mount_secret_lines(client,previous.get('urls',[])) if not recover else []
     log('正在检查服务器目录…')
     for mapping in mappings:
@@ -2162,6 +2707,10 @@ def apply_mounts(options,recover=False):
     if recover and (not previous or previous.get('aliases')!=aliases or not set(previous.get('paths',[])).issubset(set(targets))):raise OperationError('mount_target_invalid','原挂载记录不一致，已保留现有挂载，请检查后重新保存。')
     log('开始应用目录挂载配置…')
     existing_mounts=mounted_paths()
+    if reapply_missing and existing_mounts.intersection(targets):
+        raise OperationError('mount_target_invalid','挂载记录已丢失，但目录仍处于挂载状态。请先核对现有挂载。')
+    urls=['http://127.0.0.1:'+str(port)+'/m'+str(i)+'/' for i in range(len(targets))]
+    if recover and previous.get('urls')!=urls:raise OperationError('mount_target_invalid','原挂载通道已变化，未卸载现有目录，请人工检查。')
     # 先完成不会破坏旧挂载的目录、配置和 FUSE 检查，再卸载旧挂载。
     try:
         managed=Path('/mnt/safe-code');secure_root_directory(managed,0o755);managed=managed/a['username'];secure_root_directory(managed,0o755);managed=managed/client;secure_root_directory(managed,0o755)
@@ -2174,8 +2723,6 @@ def apply_mounts(options,recover=False):
     except OperationError:raise
     except Exception as error:raise OperationError('access_denied','创建目录挂载环境失败：'+str(error)) from error
     uid=pwd.getpwnam(a['username']).pw_uid;gid=pwd.getpwnam(a['username']).pw_gid
-    urls=['http://127.0.0.1:'+str(port)+'/m'+str(i)+'/' for i in range(len(targets))]
-    if recover and previous.get('urls')!=urls:raise OperationError('mount_target_invalid','原挂载通道已变化，未卸载现有目录，请人工检查。')
     old_removed=False
     if not recover:
         try:remove_mounts({'clientId':client,'syncProjects':False})
@@ -2186,17 +2733,21 @@ def apply_mounts(options,recover=False):
     try:
         if not recover:
             write_mount_secrets(client,urls,user,password)
-            write(record,json.dumps({'paths':[],'urls':urls,'aliases':aliases}),0o600)
+            write(record,json.dumps({'paths':[],'targets':targets,'urls':urls,'aliases':aliases}),0o600)
         for target,url,alias in zip(targets,urls,aliases):
-            if target in mounted:continue
+            if target in mounted:
+                link_mount_alias(alias,target)
+                continue
             target=Path(target)
             log('建立加密文件通道：'+str(target));mount_davfs(str(target),url,config,uid,gid)
-            mounted.append(str(target));write(record,json.dumps({'paths':[x for x in targets if x in mounted],'urls':urls,'aliases':aliases}),0o600)
+            mounted.append(str(target));write(record,json.dumps({'paths':[x for x in targets if x in mounted],'targets':targets,'urls':urls,'aliases':aliases}),0o600)
             link_mount_alias(alias,str(target))
+        if recover and previous.get('paths')!=targets:
+            write(record,json.dumps({'paths':targets,'targets':targets,'urls':urls,'aliases':aliases}),0o600)
         # Keep legacy m0/m1 paths after unmount too, so upgrading retains IDs.
         write(path_registry,json.dumps(remembered_paths),0o600)
         warning=sync_cloud_mount_projects()
-        return {'clientId':client,'paths':aliases,'managedPaths':mounted,'cloudWarning':warning}
+        return {'clientId':client,'paths':aliases,'managedPaths':targets,'cloudWarning':warning}
     except Exception as error:
         cleanup_error=None
         if not recover:
@@ -2325,12 +2876,17 @@ def main():
         import socks_egress
         if socks_egress.load_state():raise RuntimeError('请先停用已配置的 SOCKS5 出口。')
         result(socks_egress.probe(socks_egress.parse_proxy((request.get('options') or {}).get('proxyUrl'))));return
+    if op=='desktop_public':result(prepare_public_desktop(request.get('options') or {}));return
+    if op=='desktop_credentials':result(read_public_desktop_credentials(request.get('options') or {}));return
+    if op=='desktop_account':
+        require_desktop_services()
+        result(account());return
     if op=='account_info':result(account());return
     if op=='list_directories':result(list_directories(request.get('options') or {}));return
     if op=='create_directory':result(create_directory(request.get('options') or {}));return
     if op=='safe_code_api_repair':
         options=request.get('options') or {}
-        if options.get('action')!='repair' or options.get('accepted') is not True:
+        if options.get('action') not in ('repair','cleanup') or options.get('accepted') is not True:
             raise ValueError('请先确认故障修复范围。')
         secure_root_directory(STATE,0o700)
         result(start_job(request) if request.get('background') else safe_code_api(options));return

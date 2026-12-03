@@ -9,6 +9,31 @@ spec=importlib.util.spec_from_file_location('network',root/'src/SafeCode.Core/Re
 n=importlib.util.module_from_spec(spec);spec.loader.exec_module(n)
 aspec=importlib.util.spec_from_file_location('agent',root/'src/SafeCode.Core/Remote/agent.py')
 a=importlib.util.module_from_spec(aspec);aspec.loader.exec_module(a)
+class TableOwnership(unittest.TestCase):
+    def test_marked_table_snapshot_with_and_without_flags(self):
+        for flags in ('', '\tflags dormant\n'):
+            with self.subTest(flags=flags):
+                snapshot='table inet safe_code_ip {\n'+flags+'\tcomment "Safe Code managed"\n}\n'
+                with patch.object(n,'run',return_value=subprocess.CompletedProcess([],0,snapshot,'')):
+                    self.assertEqual(n.existing_table(),snapshot)
+
+    def test_unmarked_table_with_chain_comment_is_preserved(self):
+        snapshot='table inet safe_code_ip {\n\tchain input {\n\t\tcomment "Safe Code managed"\n\t}\n}\n'
+        with patch.object(n,'run',return_value=subprocess.CompletedProcess([],0,snapshot,'')):
+            with self.assertRaises(n.PolicyError):
+                n.existing_table()
+
+    def test_failed_read_is_only_absent_if_table_is_not_listed(self):
+        for tables in ([],[{'table':{'family':'inet','name':n.TABLE}}]):
+            listing=json.dumps({'nftables':tables})
+            replies=[subprocess.CompletedProcess([],1,'','read failed'),subprocess.CompletedProcess([],0,listing,'')]
+            with self.subTest(tables=tables),patch.object(n,'run',side_effect=replies):
+                if tables:
+                    with self.assertRaises(n.PolicyError):
+                        n.existing_table()
+                else:
+                    self.assertIsNone(n.existing_table())
+
 class Transactions(unittest.TestCase):
     def setUp(self):
         temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup);self.base=Path(temp.name)

@@ -73,6 +73,8 @@ public static class DeploymentCatalog
     };
 }
 public sealed class UnsupportedOsException(string message) : Exception(message);
+public sealed class SshSetupConnectionException(string stage, Exception cause)
+    : IOException($"SSH 已通过认证，随后在{stage}时中断或超时。请检查 VPS 的 SSH 会话和网络状态后重试。",cause);
 public static class JsonDefaults
 {
     public static readonly JsonSerializerOptions Options = new() { PropertyNameCaseInsensitive = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase, WriteIndented = true };

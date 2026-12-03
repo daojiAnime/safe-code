@@ -1,9 +1,11 @@
 import importlib.util
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import socket
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('device_bridge_fixture', ROOT/'tools/desktop-api/device_bridge.py')
@@ -12,6 +14,70 @@ spec.loader.exec_module(bridge)
 
 
 class DevicePairingTests(unittest.TestCase):
+    def test_admin_list_and_live_pairing_agree_on_ready_pending_and_legacy_devices(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            legacy, required = root/'ssh-devices', root/'device-required'
+            legacy.mkdir()
+            required.mkdir()
+            a, b, c, d, e = owners = [format(i, '064x') for i in range(5)]
+            first, last = 'ssh-'+'1'*20, 'ssh-'+'f'*20
+            for owner in owners[:3]:
+                for device in (last, first):
+                    (legacy/f'{owner}-{device}').touch()
+            (legacy/f'{d}-{first}').symlink_to(legacy/f'{a}-{first}')
+            (legacy/f'{e}-{first}-old').touch()
+            (required/c).touch()
+
+            def compare(expected):
+                with patch.object(bridge.sqlite3, 'connect', wraps=bridge.sqlite3.connect) as connect:
+                    self.assertEqual(bridge.listed_devices(root, owners), expected)
+                    self.assertLessEqual(connect.call_count, 1)
+                self.assertEqual([bridge.paired_device(root, owner) for owner in owners],
+                                 [expected.get(owner) for owner in owners])
+
+            compare({a:first, b:first})
+            self.assertFalse((root/'device-bridge.sqlite3').exists())
+            store = bridge.Devices(root, home=root)
+            with closing(store.connect()) as db, db:
+                for i, (owner, ready, expiry) in enumerate([
+                    (a, 1, 60), (a, 1, 60), (a, 0, 400), (b, 0, 200),
+                    (c, 0, 200), (c, 0, 300), (d, 0, 100)
+                ]):
+                    device = format(i+1, '020x')
+                    db.execute('INSERT INTO devices(id,owner,proof,platform,hostname,alias,port,expires,ready) '
+                               'VALUES (?,?,?,?,?,?,?,?,?)',
+                               (device, owner, 'fixture', 'macos', 'test', 'mac-'+device, 45300+i, expiry, ready))
+            with patch.object(bridge.time, 'time', return_value=100):
+                compare({a:format(1,'020x'), b:first, c:format(6,'020x')})
+                self.assertEqual(bridge.listed_devices(root, [e]), {})
+                self.assertEqual(bridge.listed_devices(root, []), {})
+
+
+    def test_device_liveness_reads_a_fragmented_ssh_prefix_with_a_deadline(self):
+        with tempfile.TemporaryDirectory() as folder:
+            devices = bridge.Devices(Path(folder), home=Path(folder))
+            row = dict(ready=True, expires=bridge.time.time()+60, port=1234, id='a'*20,
+                       platform='macos', hostname='fixture', username='fixture', alias='fixture', hostkey=None)
+            for chunks, online in [([b'S', b'S', b'H-'], True), ([b'SSH-'], True),
+                                   ([b'S', b''], False), ([b'S', b'X'], False),
+                                   ([b'S', socket.timeout()], False)]:
+                with self.subTest(chunks=chunks):
+                    stream = MagicMock()
+                    stream.__enter__.return_value = stream
+                    stream.recv.side_effect = chunks
+                    with patch.object(devices, 'enrolled', return_value=row), \
+                         patch.object(bridge.socket, 'create_connection', return_value=stream):
+                        if online:
+                            self.assertEqual(devices.chat_binding('owner','macos',row['id'],'proof')['id'], row['id'])
+                        else:
+                            with self.assertRaises(bridge.DeviceOffline):
+                                devices.chat_binding('owner','macos',row['id'],'proof')
+                    timeouts = [args[0] for args, _ in stream.settimeout.call_args_list]
+                    self.assertEqual(len(timeouts), len(chunks))
+                    self.assertTrue(all(0 < value <= 2 for value in timeouts))
+                    self.assertEqual(timeouts, sorted(timeouts,reverse=True))
+
     def test_key_can_use_only_its_verified_ssh_device_and_stops_when_identity_changes(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

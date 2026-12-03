@@ -8,14 +8,56 @@ public sealed class WindowsClients : IDisposable
 {
     private readonly List<Process> terminals = [];
     private readonly List<RdpDesktop> desktops=[];
+    // Accessed on the UI thread. Share the pending open as well as the live window.
+    private readonly Dictionary<SshSession, Task<RdpDesktop>> desktopOpens = [];
+    private bool disposed;
     internal RdpResizePreferences? ResizePreferences { get; set; }
     internal Action<Exception?>? DisplayOperationCompleted { get; set; }
-    public async Task OpenDesktopAsync(SshSession session,CancellationToken ct,DesktopResolution? resolution=null)=>await LaunchDesktopAsync(session,ct,resolution);
+    public async Task OpenDesktopAsync(SshSession session, CancellationToken ct, DesktopResolution? resolution = null)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        while (desktopOpens.TryGetValue(session, out var pending))
+        {
+            var existing = await pending.WaitAsync(ct);
+            if (existing.CanActivateDesktop)
+            {
+                if (existing.WindowState == System.Windows.Forms.FormWindowState.Minimized)
+                    existing.WindowState = System.Windows.Forms.FormWindowState.Normal;
+                existing.Activate();
+                return;
+            }
+            if (!existing.IsDisposed) existing.Close();
+            if (desktopOpens.TryGetValue(session, out var current) && current == pending)
+                desktopOpens.Remove(session);
+        }
+
+        ct.ThrowIfCancellationRequested();
+        ObjectDisposedException.ThrowIf(disposed, this);
+        var opening = LaunchDesktopAsync(session, ct, resolution);
+        desktopOpens[session] = opening;
+        try
+        {
+            var window = await opening;
+            window.FormClosed += (_, _) => Forget();
+        }
+        catch
+        {
+            Forget();
+            throw;
+        }
+
+        void Forget()
+        {
+            if (desktopOpens.TryGetValue(session, out var current) && current == opening)
+                desktopOpens.Remove(session);
+        }
+    }
     private async Task<RdpDesktop> LaunchDesktopAsync(SshSession session,CancellationToken ct,DesktopResolution? resolution=null)
     {
-        if(session.Server?.DesktopReady!=true)throw new InvalidOperationException("请先安装虚拟桌面。");
-        var account=await session.RequestAsync<AccountInfo>("account_info",null,ct);
+        if(session.Server?.DesktopReady!=true)throw new DesktopNotReadyException();
+        var account=await session.RequestAsync<AccountInfo>("desktop_account",null,ct);
         var connection=await session.PrepareRemoteDesktopAsync(account.Username,false,ct);
+        ObjectDisposedException.ThrowIf(disposed, this);
         var window=new RdpDesktop(resolution,ResizePreferences,DisplayOperationCompleted,session.BindDesktopImagePaste(account.Username,connection.Port));desktops.Add(window);
         window.FormClosed+=(_,_)=>desktops.Remove(window);
         try{window.Show();window.Connect("127.0.0.1",connection.Port,account.Username,account.Password,resolution);return window;}catch{window.Close();window.Dispose();throw;}
@@ -149,6 +191,8 @@ public sealed class WindowsClients : IDisposable
     }
     public void Dispose()
     {
+        disposed = true;
+        desktopOpens.Clear();
         foreach(var desktop in desktops.ToArray()){try{desktop.Close();desktop.Dispose();}catch{}}
         foreach(var terminal in terminals){try{if(!terminal.HasExited)terminal.Kill();terminal.Dispose();}catch{}}
     }

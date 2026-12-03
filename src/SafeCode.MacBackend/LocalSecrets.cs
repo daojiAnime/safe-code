@@ -20,7 +20,7 @@ internal static class LocalSecrets
         byte[] plain=new byte[encrypted.Length-28];using var aes=new AesGcm(RequireKey(),16);
         aes.Decrypt(encrypted.AsSpan(0,12),encrypted.AsSpan(28),encrypted.AsSpan(12,16),plain);return plain;
     }
-    private static SavedLoginStore Login => new(Path.Combine(DirectoryOverride,"login.aes"),Protect,Unprotect);
+    internal static SavedLoginStore Login => new(Path.Combine(DirectoryOverride,"login.aes"),Protect,Unprotect);
     public static bool HasSavedLogin => Login.Exists;
     public static void Save(ConnectionSettings settings) => Login.Save(settings);
     public static ConnectionSettings? Load() => Login.Load();

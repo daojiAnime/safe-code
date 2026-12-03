@@ -48,9 +48,13 @@ with sync_playwright() as p:
  assert page.locator('.window-controls').is_hidden();assert page.locator('#codex-launch').is_disabled();assert page.locator('#claude-desktop-launch').count()==0;assert '暂不可用' in page.locator('#bridge-state').inner_text()
  assert 'macOS' in page.locator('#usage-detail').inner_text();assert '系统设置' in page.locator('.host-risk small').inner_text()
  assert page.locator('#score-source').get_attribute('href') is None
- assert page.locator('#mount-guard-status').evaluate('el=>getComputedStyle(el).backgroundColor')=='rgb(255, 248, 220)'
+ guard = page.locator('#mount-guard-status')
+ assert 'inactive' in guard.get_attribute('class').split()
+ inactive_color = guard.evaluate("el => getComputedStyle(el, '::before').backgroundColor")
  page.evaluate("safeCodeMountStatus({count:1,state:'connected',message:'Connected'})")
- page.wait_for_function("getComputedStyle(document.querySelector('#mount-guard-status')).backgroundColor==='rgb(247, 250, 246)'")
+ expect(guard).to_contain_text('守护中')
+ assert 'inactive' not in guard.get_attribute('class').split()
+ page.wait_for_function("previous => getComputedStyle(document.querySelector('#mount-guard-status'), '::before').backgroundColor !== previous", arg=inactive_color)
  page.locator('#bridge-manage').click()
  page.wait_for_selector('#app-message-dialog[open]')
  assert '自行承担后果' in page.locator('#app-message-body').inner_text()
@@ -126,7 +130,8 @@ with sync_playwright() as p:
   action.click()
   if needs_key:
    expect(newbie.locator('#safe-code-cloudcli-config')).to_be_visible()
-   expect(newbie.locator('#safe-code-cloudcli-config input')).to_have_count(1)
+   expect(newbie.locator('#safe-code-cloudcli-username')).to_be_visible()
+   newbie.locator('#safe-code-cloudcli-auth-mode').select_option('key')
    newbie.locator('#safe-code-cloudcli-api-key').fill('fixture-cloudcli-key')
    action.click()
    newbie.wait_for_function("calls.filter(message=>message.op==='safeCodeApi.install').length===2")
@@ -225,6 +230,22 @@ with sync_playwright() as p:
  assert '排队 1' in gateway.locator('.key-activity').inner_text()
  assert gateway.locator('#key-rows tr').count()==1
  assert gateway.evaluate('document.documentElement.scrollWidth===innerWidth')
+ for width in (360, 520, 740, 820, 1100):
+  gateway.set_viewport_size({'width':width,'height':670})
+  assert gateway.evaluate("""() => {
+    const rect=s=>document.querySelector(s).getBoundingClientRect();
+    const target=rect('.gateway-header'), policies=rect('.gateway-controls'), grid=rect('.metrics');
+    const controls=[...document.querySelectorAll('.gateway-header button,.gateway-controls button,#view-keys .toolbar > *')].filter(e=>e.getClientRects().length);
+    const inside=controls.every(e=>{const r=e.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth&&r.width>0});
+    const table=rect('#view-keys .table-frame');
+    const neutral=getComputedStyle(document.documentElement).backgroundColor==='rgb(246, 246, 246)'&&
+      getComputedStyle(document.querySelector('.metrics')).borderTopColor==='rgb(220, 220, 220)';
+    return neutral&&inside&&target.bottom<=policies.top&&policies.bottom<=grid.top&&Math.abs(grid.left-table.left)<1&&
+      Math.abs(grid.right-table.right)<1&&document.documentElement.scrollWidth===innerWidth;
+  }"""), width
+  gateway.locator('[data-view=requests]').click()
+  assert gateway.evaluate("document.documentElement.scrollWidth===innerWidth")
+  gateway.locator('[data-view=keys]').click()
  gateway.locator('#key-search').fill('不存在')
  assert gateway.locator('#key-empty').is_visible()
  gateway.locator('#key-search').fill('')

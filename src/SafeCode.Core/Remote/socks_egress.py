@@ -262,7 +262,10 @@ def guard_rules(state):
     # Only postrouting sees the output device after the route hook changes the mark.
     proxy_flow = f"""meta skuid {int(state['uid'])} ip daddr {state['address']} tcp dport {int(state['port'])} return
         meta skuid {int(state['uid'])} ip daddr {state['address']} meta l4proto udp return"""
-    link_traffic = """ip daddr 255.255.255.255 udp sport 68 udp dport 67 return
+    # In postrouting iif is zero only for locally generated packets.
+    link_traffic = """meta iif 0 ip daddr 169.254.0.0/16 tcp dport { 80, 443 } return
+        meta iif 0 ip daddr 169.254.0.0/16 udp dport 123 return
+        ip daddr 255.255.255.255 udp sport 68 udp dport 67 return
         ip6 daddr { fe80::/10, ff02::/16 } icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } return"""
     return f"""table inet {TABLE} {{
     comment "{OWNER}"

@@ -1,1 +1,8 @@
-<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup><ItemGroup><ProjectReference Include="../SafeCode.Core/SafeCode.Core.csproj" /></ItemGroup></Project>
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../SafeCode.Core/SafeCode.Core.csproj" />
+    <Compile Include="../SafeCode.Desktop/ConnectionErrors.cs" Link="ConnectionErrors.cs" />
+    <Compile Include="../SafeCode.Desktop/MainPageRecovery.cs" Link="MainPageRecovery.cs" />
+  </ItemGroup>
+</Project>

@@ -37,7 +37,7 @@ internal sealed class MountTray : IDisposable
         appIcon=File.Exists(path)?new System.Drawing.Icon(path):new System.Drawing.Icon(System.Drawing.SystemIcons.Shield,32,32);
         icon.Icon=appIcon;icon.Text="Safe Code";icon.Visible=true;
         view.CreationProperties=new CoreWebView2CreationProperties{UserDataFolder=Path.Combine(dataDirectory,"WebView")};
-        view.DefaultBackgroundColor=System.Drawing.Color.FromArgb(250,251,249);
+        view.DefaultBackgroundColor=System.Drawing.Color.FromArgb(250,250,250);
         view.CoreWebView2InitializationCompleted+=(_,e)=>
         {
             if(!e.IsSuccess)return;

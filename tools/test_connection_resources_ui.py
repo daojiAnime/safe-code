@@ -76,11 +76,14 @@ with sync_playwright() as p:
     page.wait_for_function("document.querySelector('#resource-cpu').textContent==='7.5 %'")
     assert page.locator('#resource-memory').inner_text() == '2.0 / 8.0 G'
     assert page.locator('#resource-disk').inner_text() == '12.0 / 60.0 G'
+    meters = page.locator('#server-resources meter')
+    assert meters.evaluate_all('items=>items.map(m=>m.value)') == [7.5, 25, 20]
     page.wait_for_function("document.querySelector('#environment-rating-result').textContent==='低风险 · 22/100'")
     assert 'VPS用户：workspace' in page.locator('.environment-rating').get_attribute('title')
-    labels = page.locator('.ip-address-label')
-    assert abs(labels.nth(0).bounding_box()['x'] - labels.nth(1).bounding_box()['x']) < 1
-    assert abs(labels.nth(0).bounding_box()['x'] - page.locator('.server-resources dt').first.bounding_box()['x']) < 1
+    # Sample one animation frame so the overview's entrance cannot move between reads.
+    edges = page.locator('.ip-address-label, .server-resources > div:first-child dt').evaluate_all(
+        'labels => labels.map(label => label.getBoundingClientRect().left)')
+    assert len(edges) == 3 and max(edges) - min(edges) < 1, edges
     page.screenshot(path=str(evidence / 'workspace.png'))
     page.evaluate("environmentMode='fail'")
     page.clock.fast_forward(60100)
@@ -92,6 +95,10 @@ with sync_playwright() as p:
     page.clock.fast_forward(5100)
     page.wait_for_function("document.querySelector('#resource-cpu').textContent==='—'")
     assert '暂不可用' in page.locator('#server-resources').get_attribute('title')
+    assert meters.evaluate_all("items=>items.every(m=>!m.hasAttribute('value') && getComputedStyle(m).visibility==='hidden')")
+    page.evaluate("setResources({cpuPercent:0,memoryUsedBytes:4,memoryTotalBytes:0,diskUsedBytes:2,diskTotalBytes:2})")
+    assert meters.evaluate_all("items=>items.map(m=>m.getAttribute('value'))") == ['0', None, '100']
+    page.evaluate('setResources(null)')
     page.evaluate("resourceMode='hold'")
     page.clock.fast_forward(5100)
     page.wait_for_function('window.heldResource')

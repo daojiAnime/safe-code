@@ -1,6 +1,6 @@
 'use strict';
 
-function createGatewayLineChart(container) {
+function createGatewayLineChart(container, signal) {
   const canvas = container.querySelector('canvas');
   const readout = container.querySelector('.chart-readout');
   const context = canvas.getContext('2d');
@@ -34,8 +34,8 @@ function createGatewayLineChart(container) {
     const y = value => bottom - (bottom - top) * value / maximum;
     plot = {left, right};
     context.font = colors.getPropertyValue('--type-small').trim() + ' system-ui, sans-serif';
-    context.fillStyle = '#586d64';
-    context.strokeStyle = '#e6ece8';
+    context.fillStyle = '#686868';
+    context.strokeStyle = '#e8e8e8';
     context.lineWidth = 1;
     context.textAlign = 'right';
     context.textBaseline = 'middle';
@@ -74,7 +74,7 @@ function createGatewayLineChart(container) {
       context.stroke(path);
     }
     if (selected == null) return;
-    context.strokeStyle = '#a2b0a8';
+    context.strokeStyle = '#b1b1b1';
     context.lineWidth = 1;
     context.beginPath();
     context.moveTo(x(selected), top);
@@ -112,7 +112,9 @@ function createGatewayLineChart(container) {
     const index = {ArrowLeft: Math.max(0, current - 1), ArrowRight: Math.min(last, current + 1), Home: 0, End: last}[event.key];
     inspect(index);
   });
-  new ResizeObserver(draw).observe(canvas);
+  const observer = new ResizeObserver(draw);
+  observer.observe(canvas);
+  signal?.addEventListener('abort', () => observer.disconnect(), {once: true});
 
   return (nextLabels, nextSeries) => {
     labels = nextLabels;

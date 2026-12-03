@@ -49,6 +49,78 @@ function showScreen(name) {
   appWindow.classList.toggle('wide',name==='workspace');
   appWindow.classList.toggle('api-window',name==='api');
 }
+function setWorkspacePhase(phase) {
+  $('#workspace-screen').dataset.phase = phase;
+  const preview = phase === 'preview';
+  $('#workspace-connection-state').textContent = preview ? '开发预览' : '已连接';
+  $('#connection-progress').hidden = phase !== 'connecting' && phase !== 'failed';
+}
+
+function revealWorkspace(includeOverview = true) {
+  const workspace = $('#workspace-screen');
+  if (workspace.hidden || !['ready', 'preview'].includes(workspace.dataset.phase) ||
+      matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+
+  const elements = includeOverview ? [...workspace.querySelectorAll('.workspace-heading, .connected-header, .workspace-tabs')] : [];
+  const items = currentMode === 'deployment'
+    ? workspace.querySelectorAll('.deployment-heading, .step, .deploy-footer')
+    : workspace.querySelectorAll('.unified-maintenance-cards > *');
+  for (const [i, element] of [...elements, ...items].entries()) {
+    element.animate([{opacity: 0, transform: 'translateX(-14px)'}, {opacity: 1, transform: 'none'}],
+      {duration: 230, delay: Math.min(i * 26, 210), easing: 'cubic-bezier(.2,.72,.25,1)', fill: 'backwards'});
+  }
+}
+
+function sameServer(a, b) {
+  return a.host.toLowerCase() === b.host.toLowerCase() && a.username === b.username && (a.port || 22) === (b.port || 22);
+}
+
+let pickerRequest = 0;
+async function openServerPicker(current, loadProfiles, choose) {
+  const dialog = $('#server-switch-dialog'), list = $('#server-switch-list'), status = $('#server-switch-status');
+  if (!current || dialog.open) return;
+  const request = ++pickerRequest;
+  function select(profile) {
+    dialog.close();
+    choose(profile);
+  }
+  function render(profiles) {
+    list.replaceChildren();
+    for (const profile of [current, ...profiles.filter(p => !sameServer(current, p))]) {
+      const row = document.createElement('li'), button = document.createElement('button');
+      const label = document.createElement('span'), host = document.createElement('strong'), detail = document.createElement('small');
+      const active = sameServer(current, profile);
+      button.type = 'button';
+      button.className = 'server-option';
+      host.textContent = profile.host;
+      detail.textContent = profile.username + ' · SSH ' + (profile.port || 22);
+      label.append(host, detail);
+      button.append(label);
+      if (active) {
+        button.disabled = true;
+        const state = document.createElement('span');
+        state.className = 'server-current'; state.textContent = '当前连接'; button.append(state);
+      } else {
+        button.onclick = () => select(profile);
+      }
+      row.append(button); list.append(row);
+    }
+  }
+  render([]);
+  status.textContent = '正在读取已保存的服务器…';
+  dialog.querySelector('[data-dialog-dismiss]').onclick = () => dialog.close();
+  $('#server-switch-other').onclick = () => select(null);
+  dialog.showModal();
+  try {
+    const profiles = await loadProfiles();
+    if (request !== pickerRequest || !dialog.open) return;
+    render(profiles);
+    status.textContent = list.children.length === 1 ? '首次连接其他服务器后，可在这里直接切换。' : '';
+  } catch {
+    if (request === pickerRequest && dialog.open) status.textContent = '无法读取已保存的服务器，可手动连接其他服务器。';
+  }
+}
+
 function stopWork(){for(const timer of advancedTimers)clearTimeout(timer);advancedTimers.clear();if(ipQueryController)ipQueryController.abort();clearTimeout(connectionTimer);runToken++;busy=false;}
 function exit(){stopWork();$('#login-form').reset();appWindow.hidden=true;if($('#restore-window'))$('#restore-window').hidden=true;$('#ip-policy-dialog').close();$('#socks-dialog')?.close();$('#localization-dialog').close();$('#mount-dialog').close();$('#resolution-dialog')?.close();$('#maintenance-result').close();$('#result-body').replaceChildren();$('#client-window').close();$('#client-frame').removeAttribute('src');document.title='Safe Code · 已退出';}
 if($('#close'))$('#close').onclick=exit;
@@ -64,11 +136,13 @@ if($('#maximize'))$('#maximize').onclick=()=>{
   $('#maximize').classList.toggle('is-maximized',expanded);
 };
 function switchMode(mode){
+  const changed = mode !== currentMode;
   currentMode=mode;
   $('#deployment-panel').hidden=mode!=='deployment';$('#maintenance-panel').hidden=mode!=='maintenance';
   for(const value of ['deployment','maintenance']){
     const button=$('#'+value+'-mode');button.classList.toggle('active',mode===value);button.setAttribute('aria-pressed',String(mode===value));
   }
+  if (changed) revealWorkspace(false);
 }
 $('#deployment-mode').onclick=()=>switchMode('deployment');
 $('#maintenance-mode').onclick=()=>switchMode('maintenance');
@@ -113,14 +187,42 @@ function returnToServerLogin(){
   stopWork();
   serverConnection={ingressIp:'',egressIp:''};
   $('#server-ingress').textContent='';$('#server-address').textContent='';
-  $('#update-login-password').hidden=true;$('#disconnect-server').hidden=true;
+  $('#update-login-password').hidden=true;$('#switch-server').hidden=true;$('#disconnect-server').hidden=true;
   $('#login-form').reset();
   $('#username').required=true;$('#password').required=true;
   resetLogin();showScreen('login');$('#ip').focus();
 }
 $('#disconnect-server').onclick=returnToServerLogin;
 function isDeveloperHost(host){return ['127.0.0.1','localhost','::1','[::1]'].includes(host.toLowerCase());}
+function setResourceReading(id, text, percent) {
+  const reading = document.getElementById(id);
+  const meter = reading.parentElement.querySelector('meter');
+  reading.textContent = text;
+  if (Number.isFinite(percent)) {
+    meter.value = Math.max(0, Math.min(100, percent));
+    reading.parentElement.title = meter.getAttribute('aria-label') + ' ' + meter.value.toFixed(1) + '%';
+  } else {
+    meter.removeAttribute('value');
+    reading.parentElement.removeAttribute('title');
+  }
+}
+function setResources(stats, message) {
+  const cpu = stats?.cpuPercent;
+  const gib = bytes => (bytes / 1024 ** 3).toFixed(1);
+  const validCpu = Number.isFinite(cpu) && cpu >= 0 && cpu <= 100;
+  setResourceReading('resource-cpu', validCpu ? cpu.toFixed(1) + ' %' : '—', validCpu ? cpu : null);
+  for (const resource of ['memory', 'disk']) {
+    const used = stats?.[resource + 'UsedBytes'];
+    const total = stats?.[resource + 'TotalBytes'];
+    const known = Number.isFinite(used) && used >= 0 && Number.isFinite(total) && total > 0;
+    const text = known ? gib(used) + ' / ' + gib(total) + ' G' : '— / — G';
+    setResourceReading('resource-' + resource, text, known ? 100 * (used / total) : null);
+  }
+  $('#server-resources').title = message || '服务器实时监控，每5秒更新；内存按已用量显示（扣除可回收缓存），硬盘为根分区；容量按 GiB 显示。';
+}
 function enterDeveloperPreview(){
+  setResources(null,'预览模式未连接服务器，不显示模拟的监控数值。');
+  setWorkspacePhase('preview');$('#workspace-hostname').textContent='服务器工作台';$('#switch-server').hidden=true;
   stopWork();serverConnection={ingressIp:'127.0.0.1',egressIp:'127.0.0.1'};
   $('#password').value='';$('#server-ingress').textContent='127.0.0.1';$('#server-address').textContent='127.0.0.1';$('#update-login-password').hidden=true;$('#disconnect-server').hidden=true;
   states=Array(tasks.length).fill('pending');taskLogs=Array(tasks.length).fill('');resetDeploymentSettings();
@@ -128,21 +230,46 @@ function enterDeveloperPreview(){
   let banner=$('#developer-preview');if(!banner){banner=document.createElement('div');banner.id='developer-preview';banner.className='developer-preview';const titlebar=$('.window>.titlebar');if(titlebar)titlebar.insertBefore(banner,$('.window-controls'));}
   banner.replaceChildren(document.createTextNode('开发预览 · 未连接服务器 '));
   const back=document.createElement('button');back.className='text-button';back.textContent='返回登录';back.onclick=()=>location.reload();banner.append(back);
-  renderTasks();resetLogin();switchMode('deployment');showScreen('workspace');
+  renderTasks();resetLogin();switchMode('deployment');showScreen('workspace');revealWorkspace();
 }
 // 预览地址不需要填写用户名或密码。
 $('#ip').addEventListener('input',()=>{const preview=isDeveloperHost($('#ip').value.trim());$('#username').required=!preview;$('#password').required=!preview;});
-$('#login-form').onsubmit=event=>{
-  event.preventDefault();if(window.__safeCodeDesktop){showAppMessage('客户端核心模块未就绪，无法连接。');return;}const ip=$('#ip').value.trim();const username=$('#username').value.trim();
-  if(isDeveloperHost(ip)){enterDeveloperPreview();return;}
-  if(!ip || !username){$('#connection-message').textContent='请填写 IP 地址和用户名。';$('#connection-message').className='connection-message error';return;}
-  $('#login-form').querySelectorAll('input,button').forEach(el=>el.disabled=true);$('#back').disabled=true;
-  $('#connect').textContent='正在连接…';$('#connection-message').textContent='正在建立 SSH 连接，请稍候…';$('#connection-message').className='connection-message connecting';
-  connectionTimer=setTimeout(()=>{
-    serverConnection = { ingressIp: ip, egressIp: ip };
-    $('#password').value='';$('#server-ingress').textContent=serverConnection.ingressIp;$('#server-address').textContent=serverConnection.egressIp;$('#disconnect-server').hidden=false;
-      states=Array(tasks.length).fill('pending');taskLogs=Array(tasks.length).fill('');resetDeploymentSettings();selecting=false;selectedTasks.clear();renderTasks();resetLogin();switchMode('deployment');$('#maintenance-result').close();showScreen('workspace');queryIpInfo(serverConnection.egressIp);
-  },1400);
+const browserServers = [];
+let browserServer;
+function connectBrowserServer(profile) {
+  stopWork();
+  browserServer = profile;
+  setWorkspacePhase('connecting');
+  $('#connection-progress-text').textContent = '正在连接服务器…';
+  $('#connection-progress').classList.remove('failed');
+  $('#retry-connect').hidden = $('#edit-connection').hidden = true;
+  $('#cancel-connect').hidden = false;
+  showScreen('workspace');
+  $('#connection-progress-text').focus();
+  connectionTimer = setTimeout(() => {
+    const {host} = profile;
+    if (!browserServers.some(item => sameServer(profile, item))) browserServers.push(profile);
+    serverConnection = {ingressIp: host, egressIp: host};
+    $('#password').value = '';
+    $('#server-ingress').textContent = $('#server-address').textContent = host;
+    $('#disconnect-server').hidden = $('#switch-server').hidden = false;
+    states = Array(tasks.length).fill('pending'); taskLogs = Array(tasks.length).fill('');
+    resetDeploymentSettings(); selecting = false; selectedTasks.clear();
+    renderTasks(); resetLogin(); switchMode('deployment'); $('#maintenance-result').close();
+    setWorkspacePhase('ready'); revealWorkspace(); $('#workspace-hostname').focus({preventScroll:true});
+    queryIpInfo(host);
+  }, 1400);
+}
+$('#cancel-connect').onclick = returnToServerLogin;
+$('#switch-server').onclick = () => openServerPicker(browserServer, () => browserServers,
+  target => target ? connectBrowserServer(target) : returnToServerLogin());
+$('#login-form').onsubmit = event => {
+  event.preventDefault();
+  if (window.__safeCodeDesktop) {showAppMessage('客户端核心模块未就绪，无法连接。');return;}
+  const host = $('#ip').value.trim(), username = $('#username').value.trim();
+  if (isDeveloperHost(host)) {enterDeveloperPreview();return;}
+  if (!host || !username) {$('#connection-message').textContent='请填写 IP 地址和用户名。';return;}
+  connectBrowserServer({host, username, port: Number($('#ssh-port').value) || 22});
 };
 function renderTasks(){
   const ready=deploymentSettingsReady();
@@ -166,6 +293,7 @@ function renderTasks(){
     if(i===0||i===1){const settings=document.createElement('button');settings.className='deploy-button locale-settings-button';settings.textContent='自定义';settings.setAttribute('aria-label',i===0?'自定义工作用户和机器名称':'自定义本土化');settings.disabled=busy||(window.__safeCodeDesktop&&!!$('#developer-preview'));settings.onclick=i===1?openLocalization:()=>openAccountSettings();row.append(number,copy,settings,button);}else row.append(number,copy,button);return row;
   }));
   const completed=states.filter(state=>state==='done').length;
+  $('#deployment-progress').value=completed;
   $('#overall-status').textContent=completed===tasks.length?'全部配置完成':completed+' / '+tasks.length+' 已完成';
   const finished=completed===tasks.length;
   $('#overall-detail').textContent=!ready&&(!finished||accountDraftPending)?'请先分别打开前两项「自定义」并保存设置。':finished?'开发环境已就绪。':'可单项部署，或选择所需项目批量部署。';
@@ -176,7 +304,7 @@ function renderTasks(){
 function canDeployTask(index){return states[index]!=='done'||(index===0&&accountDraftPending);}
 function updateBatchControls(){
   $('#cancel-selection').hidden=!selecting;
-  $('.deployment-heading > span').textContent=selecting?'勾选要部署的项目，已完成项不可选。':'按步骤部署，或一次完成。';
+  $('.deployment-heading > span').textContent=selecting?'勾选要部署的项目，已完成项不可选。':'';
   if(selecting){
     $('#deploy-all').textContent='开始部署（'+selectedTasks.size+' 项）';
     $('#deploy-all').disabled=busy||!deploymentSettingsReady()||selectedTasks.size===0;
@@ -393,15 +521,9 @@ $('#ip-policy-form').onsubmit=e=>{
   if(oldExit!==serverConnection.egressIp)queryIpInfo(serverConnection.egressIp);
 };
 
-// 项目与社区链接。VPS 推广入口单独标注 sponsored。
-const resourceLinks = {
-  vps: 'https://www.rainyun.com/Agentom_',
-  qq: 'https://qm.qq.com/q/Bzd5aqxW36',
-  github: 'https://github.com/Muchuaner/safe-code'
-};
-for(const link of document.querySelectorAll('[data-resource]')){
-  const url=resourceLinks[link.dataset.resource];
-  if(url){link.href=url;link.target='_blank';link.rel='noopener noreferrer'+(link.dataset.resource==='vps'?' sponsored':'');link.referrerPolicy='no-referrer';link.removeAttribute('aria-disabled');link.title=link.textContent.trim();}
+const resourceLinkItems = $('#resource-link-items').content;
+for (const nav of document.querySelectorAll('nav.resource-links')) {
+  nav.append(resourceLinkItems.cloneNode(true));
 }
 
 function setEye(button,visible){button.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>'+(visible?'':'<path d="m3 3 18 18"/>')+'</svg>';button.setAttribute('aria-pressed',String(visible));}
@@ -418,11 +540,19 @@ $('#check-update').onclick=()=>{$('#update-status').textContent='请在 Windows 
 let appDialogQueue=Promise.resolve();
 function appDialog(message,options={}){
   const next=appDialogQueue.then(()=>new Promise(resolve=>{
+    if(options.showIf&&!options.showIf()){resolve(false);return;}
     const dialog=$('#app-message-dialog'),body=$('#app-message-body');
     $('#app-message-title').textContent=options.title||'提示';body.textContent=message;
+    if(options.link){
+      const link=document.createElement('a');
+      link.href=options.link.url;
+      link.textContent=options.link.label;
+      body.append('\n\n',link);
+    }
     body.style.whiteSpace=options.preserveWhitespace?'pre-wrap':'';
     $('#app-message-details').hidden=!options.details;$('#app-message-details').open=false;$('#app-message-details').ontoggle=()=>{$('#app-message-details summary').textContent=$('#app-message-details').open?'收起服务器指纹':'查看服务器指纹';};$('#app-message-detail-text').textContent=options.details||'';
     const yes=$('#app-message-confirm'),no=$('#app-message-cancel');yes.textContent=options.confirm||'知道了';no.textContent=options.cancel||'取消';no.hidden=!options.cancel;
+    yes.classList.toggle('danger',Boolean(options.danger));
     yes.onclick=()=>dialog.close('confirm');no.onclick=()=>dialog.close('cancel');dialog.querySelector('[data-dialog-dismiss]').onclick=()=>dialog.close('cancel');
     dialog.addEventListener('close',()=>{
       if(options.clearOnClose)body.textContent='';

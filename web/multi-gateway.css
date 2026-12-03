@@ -28,10 +28,10 @@
 .mg-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-block: 10px; }
 .mg-panel { display: grid; gap: 12px; margin-top: 14px; }
 .mg-panel[hidden], .mg-dialog [hidden] { display: none; }
-.mg-panel article { background: #fff; border: 1px solid #d6e2d8; border-radius: 10px; padding: 16px; }
+.mg-panel article { background: #fff; border: 1px solid #dcdcdc; border-radius: 10px; padding: 16px; }
 .mg-panel h2 { font-size: 16px; margin: 0 0 4px; }
-.mg-panel p { margin: 5px 0 10px; color: #52695f; }
+.mg-panel p { margin: 5px 0 10px; color: #5f5f5f; }
 .mg-panel dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(105px, 1fr)); gap: 12px; margin: 0; }
-.mg-panel dt { font-size: 12px; color: #52695f; }
+.mg-panel dt { font-size: 12px; color: #5f5f5f; }
 .mg-panel dd { font-size: 20px; font-weight: 600; margin: 3px 0 0; }
-.mg-remote > :not(.gateway-header):not(.mg-panel):not(.mg-dialog), .mg-remote .gateway-header .actions > :not(#gateway-selector):not(.mg-gear) { display: none; }
+.mg-remote > :not(.gateway-header):not(.mg-panel):not(.mg-dialog), .mg-remote .gateway-primary-actions { display: none; }

@@ -16,7 +16,9 @@ SSH 终端调用 macOS 的 Terminal 和 SSH 客户端。登录信息与工作账
 
 ## 远程桌面和目录挂载
 
-在维护模式点击「打开桌面」，Safe Code 会通过已验证的 SSH 隧道使用服务器的工作账户登录。安装包内置远程桌面组件，凭据通过本机进程管道传入。可在「分辨率设置」中选择原始大小、等比缩放、动态分辨率及启动时全屏。
+请先在 Mac 上安装 Microsoft Windows App。在维护模式点击「打开桌面」，Safe Code 会唤起 Windows App，通过 TLS 直连公网 IPv4 的 TCP 3389 端口。服务器已经有公网 xrdp 监听时，会沿用现有配置。由 Safe Code 部署并仅监听回环的 xrdp，可在首次使用时自动配置公网监听。若服务商使用安全组或端口映射，也需在服务商侧允许该端口。 缺少 Windows App 时，客户端会提供安装链接。[在 Mac App Store 安装 Windows App](https://apps.apple.com/cn/app/windows-app/id1295203466?mt=12)
+
+点击「查看链接凭据」可在独立窗口查看公网 IP、端口和工作用户的用户名、密码。可在「分辨率设置」中选择原始大小、等比缩放、动态分辨率及启动时全屏。
 
 目录挂载支持多组本机目录与服务器目录。关闭主窗口后，Safe Code 继续在后台运行。点击屏幕右上方的终端形菜单栏图标，可以查看状态、打开主界面、重连或安全退出。首次关闭主窗口时，macOS 会询问是否允许通知。允许后，点击后台运行通知也能回到主界面。安全退出会等待目录同步和卸载完成。
 
@@ -27,10 +29,20 @@ SSH 终端调用 macOS 的 Terminal 和 SSH 客户端。登录信息与工作账
 
 回到 Safe Code 主界面或登录页，在「API Key 接入」粘贴完整密钥，点击「验证并启用」。已保存的 Key 可以更换、重新启用或停用。首次接入或修改配置后，请完全退出并重新打开 Claude Desktop。聊天期间请保持 Safe Code 运行。[网关与 Key 使用说明](https://github.com/Muchuaner/safe-code/blob/main/tools/desktop-api/README.md)
 
+停用旧 Key 时若提示证书或连接错误，请核对原签发网关，恢复连接后重试，直至收到解绑确认。
+
+如果升级 Claude Desktop 后旧会话从列表消失，可在「API Key 接入」窗口查看「恢复旧会话」。当前账户的旧默认组织目录中有可恢复记录时才会显示这个按钮。勾选需要的会话并恢复，再重新打开 Claude Desktop。操作保留旧目录中的原文件，也会跳过当前列表中已存在的记录。
+
 ## 更新和反馈
 
 可在应用菜单打开「更新与反馈」，手动检查版本、提交反馈，或选择是否开启使用统计和匿名功能诊断。更新仅匹配 Apple 芯片安装包。下载并校验后退出旧版，再打开镜像替换应用。[在线更新](https://github.com/Muchuaner/safe-code/blob/main/docs/UPDATES.md) · [匿名功能诊断](https://github.com/Muchuaner/safe-code/blob/main/docs/DIAGNOSTICS.md)
 
 ## 本地构建
 
-使用 Apple Silicon、Apple Command Line Tools、.NET 10 SDK 和 CMake 构建安装包。构建工具核验上游源码及用于静态链接的 Apple Silicon OpenSSL 构建包，随应用分发 FreeRDP、OpenSSL、SDL3、SDL3_ttf、FreeType 以及 Open Sans 的许可证。
+在装有 Apple Command Line Tools、.NET 10 SDK 和 Python 3.11 或更高版本的 Apple Silicon Mac 上，从仓库根目录运行以下命令，生成带拖拽安装引导的 DMG。
+
+```sh
+python3 -m venv .local/dmg-venv
+.local/dmg-venv/bin/python -m pip install -r tools/requirements-macos-dmg.txt
+.local/dmg-venv/bin/python tools/build_macos.py
+```

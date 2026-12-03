@@ -38,9 +38,9 @@ with sync_playwright() as p:
   if accept:
    page.locator('#host-risk').check()
    page.locator('#host-enable').click()
-   page.locator('#desktop-key-open').wait_for()
-   assert page.evaluate("keyCalls.at(-1)==='desktopKey.authorizeDevice'")
-   page.locator('#desktop-key-close').click()
+   page.locator('#api-screen').wait_for()
+   assert page.evaluate("keyCalls.filter(op=>op==='desktopKey.authorizeDevice').length===1")
+   page.locator('#api-server-mode').click()
   else:
    page.locator('#host-close').click()
    page.locator('#desktop-key-dialog').wait_for(state='hidden')

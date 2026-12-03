@@ -13,7 +13,6 @@ import json
 import os
 from pathlib import Path
 import socket
-import socketserver
 import sqlite3
 import ssl
 import subprocess
@@ -24,12 +23,13 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/'tools/desktop-api'), str(ROOT/'src/SafeCode.Core/Remote')]
 from claude_usage import UsageUnavailable, query_usage, read_subscription
 from desktop_gateway import GatewayError
+import gateway_directory as directory
 from management import KeyRegistry, RequestQueue, send_admin
 from pricing import estimate
 
@@ -69,6 +69,142 @@ class SafeCodeApiTest(unittest.TestCase):
             (self.root/'keys'/key).touch()
         self.registry = KeyRegistry(self.root)
 
+    def test_remote_issue_recovers_same_job_after_lost_ack_and_delayed_receipt(self):
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+        target = X25519PrivateKey.generate()
+        sender, receiver = 'a'*32, 'b'*32
+        clock = [0]
+        submissions = []
+        waited = []
+        issued = []
+        request = {'action':'issue', 'note':'receipt fixture'}
+        expected = {'value':{'id':'fixture-id','ticket':'fixture-ticket'}}
+
+        def post(path, payload):
+            if path == '/v1/manage/target':
+                return {'public':base64.b64encode(directory.public_bytes(target)).decode()}
+            if path == '/v1/manage/submit':
+                submissions.append(dict(payload))
+                if len(submissions) == 1:
+                    raise directory.DirectoryError(503, 'lost submission acknowledgment')
+                self.assertEqual(submissions[0], payload)
+                raise directory.DirectoryError(409, 'already submitted')
+            self.assertEqual(path, '/v1/manage/wait')
+            self.assertEqual(payload['id'], submissions[0]['id'])
+            waited.append(clock[0])
+            if len(waited) == 1:
+                raise directory.DirectoryError(503, 'temporary relay outage')
+            if clock[0] < 24:
+                return {'sealed':None}
+            data = base64.b64decode(submissions[0]['sealed'])
+            context = f"SafeCode admin v1 {payload['id']} {sender} {receiver}".encode()
+            box = directory.envelope(target, data[:32], context)
+            issued.append(directory.decode(box, context+b' request', data[32:]))
+            return {'sealed':directory.encode(box, context+b' response', expected)}
+
+        def pause(_):
+            clock[0] += 4
+
+        with patch.object(directory.time,'monotonic',side_effect=lambda:clock[0]):
+            result = directory.remote_issue(post, sender, receiver, request, pause=pause)
+        self.assertEqual(result, expected)
+        self.assertEqual(issued, [request])
+        self.assertGreater(waited[-1], 19)
+
+    def test_remote_issue_sends_the_same_receipt_after_failed_result_upload(self):
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+        sender, receiver, job = 'a'*32, 'b'*32, 'c'*32
+        parent_key, child_key = X25519PrivateKey.generate(), X25519PrivateKey.generate()
+        context = f'SafeCode admin v1 {job} {sender} {receiver}'.encode()
+        box = directory.envelope(parent_key, directory.public_bytes(child_key), context)
+        request = {'action':'issue','note':'receipt fixture'}
+        result = {'id':'fixture-id','ticket':'fixture-ticket'}
+        manage = unittest.mock.Mock(return_value=result)
+        worker = directory.GatewayDirectory(self.root, manage, lambda: True)
+        worker.identity = (receiver, None, child_key)
+        saved = []
+
+        def post(path, payload):
+            self.assertEqual(path, '/v1/manage/result')
+            self.assertEqual(payload['id'], job)
+            saved.append(payload['sealed'])
+            if len(saved) <= 2:
+                raise directory.DirectoryError(503, 'upload transport closed')
+            raise directory.DirectoryError(409, 'upload already completed')
+
+        worker.post = post
+        with patch.object(worker.stop,'wait'):
+            worker.handle_job({'id':job,'parent':sender,
+                               'sealed':directory.encode(box,context+b' request',request,
+                                                         directory.public_bytes(parent_key))})
+        manage.assert_called_once_with(request)
+        self.assertEqual(len(saved), 3)
+        self.assertEqual(len(set(saved)), 1)
+        self.assertEqual(directory.decode(box, context+b' response', base64.b64decode(saved[0])),
+                         {'value':result})
+
+    def test_remote_issue_wait_does_not_block_local_admin(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def manage(request):
+            if directory.is_remote_issue(request):
+                started.set()
+                self.assertTrue(release.wait(5))
+            return request['action']
+
+        with server.AdminServer(str(self.root/'admin.sock'),manage) as admin:
+            thread = threading.Thread(target=admin.serve_forever,daemon=True)
+            thread.start()
+            try:
+                with ThreadPoolExecutor() as callers:
+                    remote = callers.submit(send_admin,self.root,b'{"action":"issue","gateway_target":"fixture"}')
+                    try:
+                        self.assertTrue(started.wait(2))
+                        self.assertEqual(send_admin(self.root,b'{"action":"list"}',timeout=2), {'value':'list'})
+                    finally:
+                        release.set()
+                    self.assertEqual(remote.result(2), {'value':'issue'})
+            finally:
+                admin.shutdown()
+                thread.join()
+
+    def test_history_and_followups_report_the_failed_prerequisite(self):
+        for endpoint, method in ((server.DESKTOP_HISTORY,server.PublicHandler.desktop_history),
+                                 (server.DESKTOP_FOLLOWUPS,server.PublicHandler.desktop_followups)):
+            with self.subTest(endpoint=endpoint):
+                handler = Mock()
+                handler.path = endpoint
+                handler.headers = {'X-SafeCode-Device':'fixture', 'X-SafeCode-Device-Proof':'fixture-proof'}
+                handler.server.registry.desktop_policy.return_value = (True,False)
+                handler.manager.cloudcli = None
+                method(handler)
+                self.assertEqual(handler.device_error.call_args.args[::2], (503,'cloudcli_not_configured'))
+                handler.manager.cloudcli = SimpleNamespace(config={})
+                method(handler)
+                self.assertEqual(handler.device_error.call_args.args[::2], (503,'cloudcli_web_auth_unavailable'))
+                handler.server.devices.chat_binding.side_effect = server.DeviceOffline('fixture offline')
+                method(handler)
+                self.assertEqual(handler.device_error.call_args.args[::2], (503,'device_offline'))
+
+    def test_web_model_catalog_reports_only_the_web_authorization_flag(self):
+        handler = Mock(path='/v1/cloudcli/models?catalog=web', headers={})
+        handler.server.config = {'cloudcli': {}}
+        handler.authorized.return_value = handler.safecode_client.return_value = True
+        cloud = handler.manager.cloudcli
+        catalog = {'data': [{'id': 'example-model'}]}
+        cloud.catalog.return_value = catalog
+        for account in (None, {'username': 'fixture-private', 'password': 'fixture-only'}):
+            cloud.config = {'desktopQuestions': account}
+            server.PublicHandler.do_GET(handler)
+            handler.reply.assert_called_with(200, {**catalog, 'cloudcliWebAccountConfigured': bool(account)})
+            self.assertEqual(catalog, {'data': [{'id': 'example-model'}]})
+        handler.authorized.return_value = False
+        server.PublicHandler.do_GET(handler)
+        self.assertEqual(handler.device_error.call_args.args[0],401)
+
     def test_desktop_history_stays_with_the_original_key_and_verified_machine(self):
         first, second, _ = self.digests
         self.assertEqual(self.registry.desktop_history_device(first, 'macos', 'machine-a', 'pair-a'), 'pair-a')
@@ -78,6 +214,29 @@ class SafeCodeApiTest(unittest.TestCase):
         self.assertEqual(registry.desktop_history_device(first, 'macos', 'machine-a', 'pair-d'), 'pair-a')
         self.assertEqual(registry.desktop_history_device(second, 'macos', 'machine-a', 'pair-e'), 'pair-b')
         self.assertEqual(registry.desktop_history_device(first, 'macos', None, 'pair-f'), 'pair-f')
+
+    def test_resuming_an_active_turn_uses_the_existing_queue_slot(self):
+        handler = object.__new__(server.PublicHandler)
+        handler.digest = self.digests[0]
+        handler.platform = 'macos'
+        handler.device = {'id': 'fixture-device'}
+        handler.verify_admitted_device = unittest.mock.Mock()
+        handler.check_model = unittest.mock.Mock()
+        response = {'content': [{'type': 'text', 'text': 'The same turn'}]}
+        payload = {'model': 'claude-fixture'}
+
+        def resume(data, *, authorize, **options):
+            self.assertIs(data, payload)
+            authorize(payload['model'])
+            return response
+
+        backend = SimpleNamespace(resume_active=resume)
+        queue = unittest.mock.Mock()
+        handler.server = SimpleNamespace(account=lambda *args, **kwargs: SimpleNamespace(cloudcli=backend), queue=queue)
+        self.assertIs(handler.execute_message(payload, stream=unittest.mock.Mock()), response)
+        handler.verify_admitted_device.assert_called_once_with()
+        handler.check_model.assert_called_once_with(payload['model'])
+        queue.slot.assert_not_called()
 
     def test_developer_policy_is_disabled_by_default_and_clears_raw_on_disable(self):
         first, second, _ = self.digests
@@ -145,6 +304,17 @@ class SafeCodeApiTest(unittest.TestCase):
         self.assertEqual(self.registry.project_bindings(updated['id']), [{**entry, **binding}])
         public.manage({'action': 'update', 'id': updated['id'], 'project_bindings': []})
         self.assertEqual(self.registry.project_bindings(updated['id']), [])
+        windows = {**binding, 'directory': r'D:\创作中心\My Work'}
+        public.manage({'action': 'update', 'id': updated['id'], 'project_bindings': [windows]})
+        other = {**entry, 'project_id': 'd63678da-348b-487d-be2c-16e5213d03a2'}
+        public.catalog_backend.managed_projects.return_value = [entry, other]
+        alias = {'project_id': other['project_id'], 'directory': 'd:/创作中心/MY WORK/'}
+        with self.assertRaisesRegex(ValueError, '重复'):
+            public.manage({'action': 'update', 'id': updated['id'], 'project_bindings': [windows, alias]})
+        for invalid in (r'D:relative', r'D:\folder\..\other', r'D:\bad.CON\file?', r'\\.\PhysicalDrive0'):
+            with self.subTest(directory=invalid), self.assertRaises(ValueError):
+                public.manage({'action': 'update', 'id': updated['id'], 'project_bindings': [{**windows, 'directory': invalid}]})
+        self.assertEqual(self.registry.project_bindings(updated['id']), [{**entry, **windows}])
         self.assertEqual(self.registry.project_bindings(issued['id']), [{**entry, **binding}])
 
     def test_turn_footer_uses_key_ledger_and_cached_windows_only(self):
@@ -399,6 +569,21 @@ class SafeCodeApiTest(unittest.TestCase):
             self.assertEqual([call.args[1] for call in restarted.call_args_list], [new_port, 45143])
         self.assertEqual(json.loads(config_path.read_text()), original)
 
+    def test_recent_requests_limits_token_bearing_rows_after_filtering(self):
+        registry = self.registry
+        first, second = self.digests[:2]
+        request = {'model': 'sonnet', 'outcome': 'failed', 'status': 500, 'wait_ms': 0, 'duration_ms': 3}
+        for tokens in range(1, 106):
+            registry.record(first, 'sonnet', True, {'input_tokens': tokens}, request=request)
+        registry.record(second, 'sonnet', False, {'cache_read_input_tokens': 106},
+                        request={**request, 'outcome': 'success', 'status': 200})
+        for _ in range(110):
+            registry.record_unadmitted(first, {**request, 'outcome': 'limited', 'status': 429})
+        self.assertEqual([row['tokens'] for row in registry.recent_requests()], list(range(106, 6, -1)))
+        self.assertEqual([row['tokens'] for row in registry.recent_requests(first)], list(range(105, 5, -1)))
+        self.assertEqual([row['tokens'] for row in registry.recent_requests(second)], [106])
+        self.assertEqual(registry.overview()['stats']['limited'], 110)
+
     def test_direct_origin_uses_current_port_and_preserves_custom_forwarding(self):
         settings = {'port': 45144, 'publicIp': None, 'bind': '0.0.0.0'}
         hints = {'sshHost': '8.8.4.4', 'assignedIps': ['10.1.2.3'], 'egressIp': '1.1.1.1'}
@@ -566,7 +751,8 @@ if sys.stdin.buffer.read(1) == b'\r':
     def test_install_checks_cloudcli_and_upgrades_existing_service_without_enabling_public(self):
         app = self.root/'desktop-api'
         unit = self.root/'safe-code-desktop-api.service'
-        entry = SimpleNamespace(pw_uid=1000, pw_name='fixture', pw_dir=str(self.root))
+        cloud_unit = self.root/'safe-code-cloudcli.service'
+        entry = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_name='fixture', pw_dir=str(self.root))
         files = {name: base64.b64encode(b'fixture').decode() for name in agent.API_FILES}
         cloud_config = self.root/'.config/safe-code/cloudcli-gateway.json'
         cloud_config.parent.mkdir(parents=True)
@@ -574,12 +760,18 @@ if sys.stdin.buffer.read(1) == b'\r':
         start_fails = True
         expected_bind = '127.0.0.1'
 
-        def run(args, **kwargs):
+        def run(args, check=True, **kwargs):
             if args[0] == 'systemctl':
+                if args[1] == 'is-active':
+                    return SimpleNamespace(returncode=0)
+                if 'Environment' in args:
+                    return SimpleNamespace(stdout='SERVER_PORT=3456\n')
                 return SimpleNamespace(stdout='fixture\n' if 'User' in args else 'not-found\n')
             if '--check-cloudcli' in args:
                 return SimpleNamespace(returncode=0,stdout=json.dumps({'needsSetup':False}))
             if '--prepare-public-gateway' in args:
+                if cloud_unit.is_file():
+                    self.assertEqual(json.loads(kwargs['stdin'])['port'],3456)
                 preflight = {'bind':expected_bind} if cloud_config.exists() else {'cloudcliKeyRequired':True}
                 return SimpleNamespace(stdout=json.dumps(preflight))
             if args[0] == '/bin/bash':
@@ -597,12 +789,14 @@ if sys.stdin.buffer.read(1) == b'\r':
         with (patch.object(agent, 'STATE', self.root),
               patch.object(agent, 'API_DIRECTORY', app),
               patch.object(agent, 'API_UNIT', unit),
+              patch.object(agent, 'CLOUD_UNIT', cloud_unit),
               patch.object(agent, 'NODE_ROOT', self.root/'node'),
               patch.object(agent, 'CODEX_BRIDGE_SOURCE_HASH', hashlib.sha256(b'fixture').hexdigest()),
               patch.object(agent, 'account', return_value={'username': 'fixture'}),
               patch.object(agent.pwd, 'getpwnam', return_value=entry),
               patch.object(agent, 'secure_root_directory'),
               patch.object(agent.os, 'access', return_value=True),
+              patch.object(agent.os, 'chown'),
               patch.object(agent.shutil, 'which', return_value='/usr/bin/node'),
               patch.object(agent, 'run', side_effect=run) as runner,
               patch.object(agent, 'safe_code_api_admin', return_value={'enabled': False, 'backend':'cloudcli'})):
@@ -624,6 +818,7 @@ if sys.stdin.buffer.read(1) == b'\r':
             cloud_config.touch()
             self.assertEqual(agent.safe_code_api(install), {'enabled':False, 'backend':'cloudcli'})
             (self.root/'legacy-key-data').write_text('fixture')
+            cloud_unit.touch()
             self.assertEqual(agent.safe_code_api(install), {'enabled':False, 'backend':'cloudcli'})
             self.assertEqual((self.root/'legacy-key-data').read_text(), 'fixture')
             self.assertEqual((app/'server.py').read_bytes(), b'fixture')
@@ -643,6 +838,7 @@ if sys.stdin.buffer.read(1) == b'\r':
               patch.object(agent, 'account', return_value={'username': entry.pw_name}),
               patch.object(agent.pwd, 'getpwnam', return_value=entry),
               patch.object(agent, 'repair_safe_code_api', return_value={'enabled': True}) as repair,
+              patch.object(agent, 'read_cloudcli_login', return_value={'state': 'unavailable'}) as login,
               patch.object(agent, 'safe_code_api_admin') as admin):
             options = {'action': 'repair', 'accepted': True, 'files': files, 'reinstallCloudCLI': True}
             self.assertEqual(agent.safe_code_api(options), {'enabled': True})
@@ -653,15 +849,123 @@ if sys.stdin.buffer.read(1) == b'\r':
             options = {**options, 'reinstallCloudCLI': False}
             self.assertEqual(agent.safe_code_api(options), {'enabled': True})
             repair.assert_called_once_with(entry, command, options, work_python)
+            lookup = {'action': 'cloudcli_login'}
+            self.assertEqual(agent.safe_code_api(lookup), {'state': 'unavailable'})
+            login.assert_called_once_with(work_python)
+            with self.assertRaisesRegex(RuntimeError, '不支持此远程网关操作'):
+                agent.safe_code_api({**lookup, 'gateway_target': 'fixture'})
+            login.assert_called_once_with(work_python)
             admin.assert_not_called()
 
-    def test_repair_only_returns_a_verified_web_login_through_the_foreground_agent(self):
+    def test_cleanup_removes_only_managed_state_and_is_repeatable(self):
+        folder = self.root.resolve()
+        app = folder/'opt/desktop-api'
+        cloud = app.with_name('cloudcli')
+        unit_dir = folder/'units'
+        unit_dir.mkdir()
+        api = unit_dir/agent.API_UNIT.name
+        cloud_unit = unit_dir/agent.CLOUD_UNIT.name
+        frp = unit_dir/'safe-code-desktop-frps.service'
+        auth = unit_dir/'safe-code-desktop-device-auth.service'
+        device = app.with_name('desktop-device')
+        manifest = device/'managed.json'
+        home = folder/'home'
+        state = home/agent.API_STATE
+        database = home/'.local/state/safe-code-cloud/auth.db'
+        config = home/'.config/safe-code/cloudcli-gateway-onboarding.json'
+        project = home/'work/project.txt'
+        history = home/'.claude/projects/native.jsonl'
+        independent = home/'.cloudcli/auth.db'
+        for path in (state/'key.pem', database, database.with_name('auth.db-wal'), config, project,
+                     history, independent, home/'.ssh/safe-code-devices/demo/identity', app/'server.py',
+                     cloud/'package.json', api, cloud_unit, frp, auth, manifest):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('fixture')
+        manifest.write_text(json.dumps({'user':'fixture', 'state':str(state),
+                                        'units':{frp.name:frp.read_text(),auth.name:auth.read_text()}}))
+        running = {unit.name for unit in (api, cloud_unit, frp, auth)}
+        transitions = []
+        protected = True
+        uid = os.stat(app).st_uid
+        actual_stat = Path.stat
+
+        def stat(path, *args, **kwargs):
+            info = actual_stat(path, *args, **kwargs)
+            if path in (app, cloud, device, frp, auth, manifest) and uid:
+                return SimpleNamespace(st_uid=0, st_mode=info.st_mode)
+            return info
+
+        def run(args, **kwargs):
+            transitions.append(args)
+            if args[1:3] == ['disable','--now']:
+                running.remove(args[-1])
+            if 'ExecStartPre' in args and protected:
+                return SimpleNamespace(stdout='/srv/startup-validation')
+            if 'Environment' in args:
+                return SimpleNamespace(stdout=f'HOME={home} DATABASE_PATH={database}')
+            unit = unit_dir/args[-1]
+            if 'FragmentPath' in args:
+                return SimpleNamespace(stdout=str(unit))
+            return SimpleNamespace(stdout='loaded' if 'LoadState' in args and unit.exists() else
+                                   'not-found' if 'LoadState' in args else '')
+
+        def user_files(operation, relative, **parameters):
+            self.assertEqual(operation, 'gateway_cleanup')
+            self.assertFalse(running)
+            completed = subprocess.run([sys.executable, '-I', '-c', agent.USER_FILES],
+                input=json.dumps({'operation':operation,'relative':relative,**parameters}), text=True,
+                capture_output=True, env={**os.environ,'HOME':str(home)})
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+
+        entry = SimpleNamespace(pw_name='fixture',pw_dir=str(home),pw_uid=1000)
+        confirmed = {'action':'cleanup','accepted':True,'confirmation':'delete_gateway_and_cloudcli'}
+        with (patch.object(Path, 'stat', stat),
+              patch.object(agent, 'STATE', folder),
+              patch.object(agent, 'API_DIRECTORY', app), patch.object(agent, 'API_UNIT', api),
+              patch.object(agent, 'CLOUD_UNIT', cloud_unit), patch.object(agent, 'cleanup_paths'),
+              patch.object(agent, 'account', return_value={'username':'fixture'}),
+              patch.object(agent.pwd, 'getpwnam', return_value=entry),
+              patch.object(agent, 'secure_root_directory'),
+              patch.object(agent, 'managed_service'), patch.object(agent, 'run', side_effect=run),
+              patch.object(agent, 'active', side_effect=lambda unit:unit in running),
+              patch.object(agent, 'user_files', side_effect=user_files),
+              patch.object(agent, 'safe_code_api_admin', return_value={'busy':True}) as admin):
+            with self.assertRaisesRegex(ValueError, '再次确认'):
+                agent.safe_code_api({'action':'cleanup','accepted':True})
+            with self.assertRaisesRegex(RuntimeError, '不支持此远程网关操作'):
+                agent.safe_code_api({**confirmed,'gateway_target':'elsewhere'})
+            with self.assertRaisesRegex(RuntimeError, '自定义启动钩子'):
+                agent.remove_managed_gateway_and_cloudcli(entry, [])
+            self.assertTrue(database.is_file())
+            protected = False
+            with self.assertRaisesRegex(RuntimeError, '排队'):
+                agent.remove_managed_gateway_and_cloudcli(entry, [])
+            self.assertTrue(database.is_file())
+            admin.return_value={'busy':False}
+            for _ in range(2):
+                self.assertTrue(agent.safe_code_api(confirmed)['cloudcliUninstalled'])
+        self.assertFalse(state.exists())
+        self.assertFalse(database.parent.exists())
+        self.assertFalse(config.exists())
+        self.assertFalse((home/'.ssh/safe-code-devices').exists())
+        self.assertFalse(any(path.exists() for path in (api, cloud_unit, frp, auth, app, cloud, device)))
+        self.assertEqual([path.read_text() for path in (project, history, independent)], ['fixture']*3)
+        self.assertEqual([args[-1] for args in transitions if args[1:3]==['disable','--now']],
+                         [api.name, frp.name, auth.name, cloud_unit.name])
+
+    def test_cloudcli_login_only_returns_verified_credentials_through_the_foreground_agent(self):
         account = {'username': 'fixture-web', 'password': 'fixture password'}
         requests = []
+        status = {"needsSetup": True}
 
         class LoginHandler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
+
+            def do_GET(self):
+                self.send_response(200 if self.path == '/api/auth/status' else 404)
+                self.end_headers()
+                self.wfile.write(json.dumps(status).encode())
 
             def do_POST(self):
                 supplied = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -688,22 +992,31 @@ if sys.stdin.buffer.read(1) == b'\r':
                 with (patch.dict(os.environ, {'HOME': str(self.root)}),
                       patch.object(agent, 'API_DIRECTORY', ROOT/'src/SafeCode.Core/Remote')):
                     save_config(account)
-                    self.assertEqual(agent.repaired_cloudcli_login([sys.executable], port),
+                    self.assertEqual(agent.read_cloudcli_login([sys.executable], port),
                                      {'state': 'verified', **account})
-                    self.assertEqual(requests, [('/api/auth/login', account)])
+                    self.assertEqual(agent.read_cloudcli_login([sys.executable]), {'state': 'verified', **account})
+                    self.assertEqual(requests, [('/api/auth/login', account)] * 2)
                     save_config({**account, 'password': 'old fixture password'})
-                    self.assertEqual(agent.repaired_cloudcli_login([sys.executable], port), {'state': 'unverified'})
+                    self.assertEqual(agent.read_cloudcli_login([sys.executable], port), {'state': 'unverified'})
                     save_config({'tokenFile': '/run/cloudcli/fixture-token'})
-                    self.assertEqual(agent.repaired_cloudcli_login([sys.executable], port), {'state': 'unavailable'})
+                    self.assertEqual(agent.read_cloudcli_login([sys.executable]), {'state': 'needs_setup'})
+                    status['needsSetup'] = False
+                    self.assertEqual(agent.read_cloudcli_login([sys.executable], port), {'state': 'account_exists'})
+                    path.unlink()
+                    self.assertEqual(agent.read_cloudcli_login([sys.executable], port), {'state': 'account_exists'})
+                    with patch.object(agent, 'API_DIRECTORY', self.root/'gateway-not-installed'):
+                        self.assertEqual(agent.read_cloudcli_login([sys.executable], port), {'state': 'account_exists'})
+                        status['needsSetup'] = 'invalid'
+                        self.assertEqual(agent.read_cloudcli_login([sys.executable], port), {'state': 'unavailable'})
                     save_config(account, mode=0o644)
-                    self.assertEqual(agent.repaired_cloudcli_login([sys.executable], port), {'state': 'unavailable'})
+                    self.assertEqual(agent.read_cloudcli_login([sys.executable], port), {'state': 'unavailable'})
                     save_config(account)
-                    self.assertEqual(agent.repaired_cloudcli_login([sys.executable], (port % 65535) + 1),
+                    self.assertEqual(agent.read_cloudcli_login([sys.executable], (port % 65535) + 1),
                                      {'state': 'unavailable'})
                     with patch.object(agent, 'JOB_DIR', self.root):
                         with self.assertRaises(ValueError):
-                            agent.repaired_cloudcli_login([sys.executable], port)
-                    self.assertEqual(len(requests), 2)
+                            agent.read_cloudcli_login([sys.executable], port)
+                    self.assertEqual(len(requests), 3)
             finally:
                 cloudcli.shutdown()
                 thread.join()
@@ -840,6 +1153,52 @@ if sys.stdin.buffer.read(1) == b'\r':
             self.assertFalse(public.manage({'action':'list'})['activation_required'])
             self.assertIsNotNone(free_issue())
 
+    def test_session_conflict_log_uses_only_a_fixed_reason_and_the_returned_request_id(self):
+        handler = object.__new__(server.PublicHandler)
+        handler.path = '/v1/messages'
+        handler.digest = self.digests[0]
+        handler.device_failure = None
+        handler.headers = {'X-SafeCode-Diagnostics': '1'}
+        for reason in ('session_unmatched', 'question_closing', 'previous_unconfirmed', 'private content'):
+            handler.route_conflict = reason
+            with handler.request_diagnostic('cloudcli'):
+                server.diagnostic(stage='session_route')
+                with self.assertLogs(server.__name__, level='WARNING') as logs:
+                    report = handler.diagnostic_result(409, 'invalid_request_error')
+            expected = 'session_conflict' if reason == 'private content' else reason
+            self.assertEqual([r.getMessage() for r in logs.records], [
+                f"SafeCode Desktop 409 request={report['id']} endpoint=messages "
+                f"stage=session_route reason={expected} elapsed_ms={report['gatewayMs']}"])
+            self.assertNotIn('route_reason', report)
+        with self.assertNoLogs(server.__name__, level='WARNING'):
+            with handler.request_diagnostic('cloudcli'):
+                server.diagnostic(stage='device_check')
+                handler.diagnostic_result(409, 'invalid_request_error')
+            handler.headers.clear()
+            with handler.request_diagnostic('cloudcli'):
+                server.diagnostic(stage='session_route')
+                self.assertIsNone(handler.diagnostic_result(409, 'invalid_request_error'))
+
+    def test_streamed_503_logs_the_diagnostic_sent_in_the_error_event(self):
+        handler = object.__new__(server.PublicHandler)
+        handler.headers = {'X-SafeCode-Diagnostics': '1'}
+        handler.path = '/v1/messages'
+        handler.digest = self.digests[0]
+        handler.device_failure = None
+        handler.sse_started = True
+        handler.wfile = io.BytesIO()
+        with handler.request_diagnostic('cloudcli'):
+            server.diagnostic(stage='cloudcli_response')
+            with self.assertLogs(server.__name__, level='WARNING') as logs:
+                handler.message_error(object(), 503, 'api_error', 'private error detail')
+        event = handler.wfile.getvalue().decode().splitlines()
+        self.assertEqual(event[0], 'event: error')
+        report = json.loads(event[1].removeprefix('data: '))['safeCodeDiagnostic']
+        self.assertEqual(report['gatewayStatus'], 503)
+        self.assertEqual([r.getMessage() for r in logs.records], [
+            f"SafeCode Desktop 503 request={report['id']} endpoint=messages "
+            f"stage=cloudcli_response reason=api_error elapsed_ms={report['gatewayMs']}"])
+
     @patch.object(server, 'device_service_problem', return_value=None)
     @patch.object(server, 'load_cloudcli_config', return_value={'fixture': True})
     def test_local_admin_and_public_api_boundary(self, _config, _device_service):
@@ -856,8 +1215,7 @@ if sys.stdin.buffer.read(1) == b'\r':
                 return {'model':'claude-test','usage':{'input_tokens':7,'output_tokens':2}}
             fake.run=model
             public.account=lambda *args, **kwargs: fake
-            with socketserver.UnixStreamServer(str(self.root/'admin.sock'),server.AdminHandler) as admin:
-                admin.manage=public.manage
+            with server.AdminServer(str(self.root/'admin.sock'),public.manage) as admin:
                 for endpoint in (public,admin):
                     threading.Thread(target=endpoint.serve_forever,daemon=True).start()
                     self.addCleanup(endpoint.shutdown)
@@ -884,18 +1242,21 @@ if sys.stdin.buffer.read(1) == b'\r':
                         args.setdefault('activation_code', 'Fixture-activation')
                     return admin_request(action, **args)['value']
 
-                def request(method, path, key=None, body=None, extra_headers=None):
+                def request(method, path, key=None, body=None, extra_headers=None, response_headers=None):
                     conn=http.client.HTTPSConnection('127.0.0.1',public.server_port,
                                                      context=ssl._create_unverified_context(),timeout=3)
                     try:
                         headers = {'Authorization': 'Bearer '+key} if key else {}
                         conn.request(method, path, body, {**headers, **(extra_headers or {})})
                         response=conn.getresponse()
+                        if response_headers is not None:
+                            response_headers.update(response.headers)
                         return response.status,response.read()
                     finally:
                         conn.close()
 
-                self.assertEqual(manage('public_status'), {'enabled': False, 'backend':'cloudcli', 'gatewayRevision':server.GATEWAY_REVISION})
+                self.assertEqual(manage('public_status'), {'enabled': False, 'backend':'cloudcli',
+                                 'gatewayRevision':server.GATEWAY_REVISION, 'cloudcliWebAccountConfigured':False})
                 for operation in ('list', 'settings', 'issue', 'enable_public'):
                     self.assertEqual(admin_request(operation), {'error': server.PUBLIC_DISABLED_MESSAGE})
                 self.assertEqual(admin_request('enable_public', accepted='true'), {'error': server.PUBLIC_DISABLED_MESSAGE})
@@ -910,7 +1271,8 @@ if sys.stdin.buffer.read(1) == b'\r':
                 with self.assertRaisesRegex(ValueError, '启用公网'):
                     server.issue(self.root, 'https://fixture.example', self.root/'unissued.key')
                 self.assertFalse((self.root/'unissued.key').exists())
-                self.assertEqual(manage('enable_public', accepted=True), {'enabled': True, 'backend':'cloudcli', 'gatewayRevision':server.GATEWAY_REVISION})
+                self.assertEqual(manage('enable_public', accepted=True), {'enabled': True, 'backend':'cloudcli',
+                                 'gatewayRevision':server.GATEWAY_REVISION, 'cloudcliWebAccountConfigured':False})
                 runtime = manage('public_status', runtime=True)
                 self.assertEqual((runtime['enabled'], runtime['active'], runtime['waiting']), (True, 0, 0))
                 self.assertEqual(runtime['subscription'], {'state': 'unavailable', 'windows': {}})
@@ -954,7 +1316,8 @@ if sys.stdin.buffer.read(1) == b'\r':
                     legacy = next(key for key in summary['keys'] if key['id'] == legacy_id)
                     self.assertEqual(legacy['active_count'], 2)
                 with server.PublicServer(self.root,{'bind':'127.0.0.1','port':0}) as reopened:
-                    self.assertEqual(reopened.manage({'action':'public_status'}), {'enabled':True, 'backend':'cloudcli', 'gatewayRevision':server.GATEWAY_REVISION})
+                    self.assertEqual(reopened.manage({'action':'public_status'}), {'enabled':True, 'backend':'cloudcli',
+                                     'gatewayRevision':server.GATEWAY_REVISION, 'cloudcliWebAccountConfigured':False})
                     self.assertEqual(reopened.manage({'action':'list'})['concurrency'], 2)
                 self.assertEqual(request('GET','/v1/cloudcli/models',legacy_key)[0],403)
                 self.assertEqual(request('GET','/v1/cloudcli/models',legacy_key,extra_headers=desktop_headers)[0],200)
@@ -994,6 +1357,20 @@ if sys.stdin.buffer.read(1) == b'\r':
                     error = json.loads(body)['error']
                     self.assertEqual((status, error['type'], error['code']), (status_code, kind, code))
                     self.assertNotIn('private', error['message'])
+                with patch.object(public.owner_hosts, 'chat_binding', side_effect=server.DeviceOffline('private address')):
+                    opted_in = {**device_headers, 'X-SafeCode-Diagnostics': '1'}
+                    for path, endpoint in [(counter_path, 'count_tokens'), ('/v1/cloudcli/messages', 'messages')]:
+                        headers = {}
+                        with self.assertLogs(server.__name__, level='WARNING') as logs:
+                            status, _ = request('POST', path, key, '{}', opted_in, headers)
+                        report = json.loads(headers['X-SafeCode-Gateway-Diagnostic'])
+                        self.assertEqual((status, report['stage']), (503, 'device_check'))
+                        self.assertEqual([row.getMessage() for row in logs.records], [
+                            f"SafeCode Desktop 503 request={report['id']} endpoint={endpoint} "
+                            f"stage=device_check reason=device_offline elapsed_ms={report['gatewayMs']}"])
+                    with self.assertNoLogs(server.__name__, level='WARNING'):
+                        self.assertEqual(request('POST', counter_path, key, '{}', device_headers)[0], 503)
+                        self.assertEqual(request('POST', counter_path, None, '{}', opted_in)[0], 401)
                 self.assertEqual(post('/admin',key,False)[0],404)
                 self.assertEqual(request('GET','/v1/key/balance')[0],401)
                 self.assertEqual(request('GET','/v1/key/balance',key)[0],403)
@@ -1009,8 +1386,7 @@ if sys.stdin.buffer.read(1) == b'\r':
                 details=manage('usage',id=created['id'])
                 model_usage=details['models'][0]
                 self.assertEqual((model_usage['requests'],model_usage['input'],model_usage['output']),(1,7,2))
-                limited, success=details['recent']
-                self.assertEqual((limited['outcome'],limited['status'],limited['duration_ms']),('limited',429,None))
+                success, = details['recent']
                 self.assertEqual((success['outcome'],success['status'],success['tokens']),('success',200,9))
                 self.assertGreaterEqual(success['wait_ms'],0)
                 self.assertGreaterEqual(success['duration_ms'],0)
@@ -1049,7 +1425,7 @@ if sys.stdin.buffer.read(1) == b'\r':
                 self.assertEqual(manage('delete', id=created['id']), {'id': created['id']})
                 self.assertEqual(manage('delete', id=created['id']), {'id': created['id']})
                 public.registry.record(created['id'], success['model'], False, {'output_tokens': 1}, request=success)
-                public.registry.record_unadmitted(created['id'], limited)
+                public.registry.record_unadmitted(created['id'], {**success, 'outcome': 'limited', 'status': 429})
                 self.assertEqual(manage('usage', id=created['id']), {'models': [], 'recent': []})
                 key_ids = {entry['id'] for entry in manage('list')['keys']}
                 self.assertNotIn(created['id'], key_ids)
@@ -1073,8 +1449,7 @@ if sys.stdin.buffer.read(1) == b'\r':
                 self.assertEqual(post('/v1/messages',counter_key)[0],429)
                 with patch.object(fake, 'run', side_effect=server.GatewayError('Simulated model request error',400)):
                     self.assertEqual(post('/v1/messages',legacy_key)[0],400)
-                model_failure = manage('usage',id=legacy_id)['recent'][0]
-                self.assertEqual((model_failure['outcome'],model_failure['status']),('failed',400))
+                self.assertEqual(manage('usage',id=legacy_id)['recent'], [])
                 capped = manage('issue', budget_cents=0)
                 capped_key = decode_new_ticket(capped['ticket'])['key']
                 pair(capped_key)

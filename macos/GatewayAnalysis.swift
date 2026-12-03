@@ -9,7 +9,7 @@ final class GatewayAnalysis: NSStackView {
     private static let gold = GatewayStyle.color(0xac711c)
     private static let rose = GatewayStyle.color(0xbf5467)
     private static let violet = GatewayStyle.color(0x7964a7)
-    private static let gray = GatewayStyle.color(0x85938d)
+    private static let gray = GatewayStyle.color(0x919191)
 
     private let trafficUnits = GatewaySelect()
     private let latencyUnits = GatewaySelect()

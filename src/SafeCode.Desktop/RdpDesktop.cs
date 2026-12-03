@@ -16,7 +16,16 @@ internal sealed partial class RdpDesktop : F.Form
     private readonly F.ToolStripDropDownButton resizeMenu = new("显示模式");
     private readonly F.ToolStripLabel displayStatus = new("正在连接…");
     private readonly F.Timer displayTimer = new() { Interval = 250 };
+    private static readonly Guid RdpEvents = new("336D5562-EFA8-482E-8CB3-C5C0FC7A7DB6");
+    private const int OnDisconnectedId = 4;
+    private readonly F.Label disconnectMessage = new()
+    {
+        Dock = F.DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter,
+        BackColor = SystemColors.Window, ForeColor = SystemColors.WindowText, Visible = false
+    };
     private dynamic? client;
+    private bool disconnected;
+    internal bool CanActivateDesktop => !IsDisposed && !Disposing && !disconnected;
     private DesktopResolution currentResolution;
     private DesktopResolution presetResolution;
     private RdpResizeMode resizeMode;
@@ -65,6 +74,7 @@ internal sealed partial class RdpDesktop : F.Form
         ConfigureImagePaste(imageSink);
         ((ISupportInitialize)control).BeginInit();
         viewport.Controls.Add(control);
+        viewport.Controls.Add(disconnectMessage);
         Controls.Add(viewport);
         Controls.Add(toolbar);
         ((ISupportInitialize)control).EndInit();
@@ -96,9 +106,19 @@ internal sealed partial class RdpDesktop : F.Form
         advanced.ClearTextPassword = password;
         advanced.SmartSizing = true;
         advanced.RedirectClipboard = true;
+        ComEventsHelper.Combine((object)client, RdpEvents, OnDisconnectedId, (Action<int>)DesktopDisconnected);
         client.Connect();
-        ShowResolution();
         QueueDisplayUpdate();
+    }
+
+    private void DesktopDisconnected(int reason)
+    {
+        if (Disposing || IsDisposed || imageClosing) return;
+        disconnected = true;
+        displayStatus.Text = $"连接已断开（{reason}）";
+        disconnectMessage.Text = displayStatus.Text + Environment.NewLine + "请确认 SSH 已连接，然后从主窗口重新打开远程桌面。";
+        disconnectMessage.Visible = true;
+        disconnectMessage.BringToFront();
     }
 
     private DesktopResolution ViewportResolution() => new(
@@ -146,6 +166,7 @@ internal sealed partial class RdpDesktop : F.Form
 
     private void ShowResolution()
     {
+        if (!connected || disconnected) return;
         displayStatus.Text = resizeMode == RdpResizeMode.Scale && connectionConfigured && !zoomSupported
             ? "当前组件仅支持缩小" : $"{currentResolution.Width} × {currentResolution.Height}";
     }
@@ -183,7 +204,12 @@ internal sealed partial class RdpDesktop : F.Form
         {
             bool nowConnected = client.Connected == 1;
             if (nowConnected != connected) ClipboardConnectionChanged(nowConnected);
-            if (nowConnected && !connected) QueueDisplayUpdate();
+            if (nowConnected && !connected)
+            {
+                disconnected = false;
+                disconnectMessage.Visible = false;
+                QueueDisplayUpdate();
+            }
             connected = nowConnected;
             if (connected && imageShortcut.Checked && !imageHotkeyRegistered) UpdateImageHotkey();
             if (!connected || !resizePending || resizeAttempts >= 20) return;
@@ -329,6 +355,11 @@ internal sealed partial class RdpDesktop : F.Form
             StopImagePaste();
             if (hotkeyRegistered && IsHandleCreated) UnregisterHotKey(Handle, FullscreenHotkey);
             hotkeyRegistered = false;
+            if (client is not null)
+            {
+                ComEventsHelper.Remove((object)client, RdpEvents, OnDisconnectedId, (Action<int>)DesktopDisconnected);
+                client = null;
+            }
             displayTimer.Dispose();
         }
         base.Dispose(disposing);

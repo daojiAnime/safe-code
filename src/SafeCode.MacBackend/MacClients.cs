@@ -218,6 +218,14 @@ internal sealed class MacClients(string directory)
             message="已从本机 Herdr 侧边栏移除该远程机器，并停止远端 safe-code 持久终端会话。"
         };
     }
+    internal sealed record DesktopEndpoint(string Ip, int Port, string Username, string CertificateFingerprint);
+    internal sealed record DesktopCredentials(string Ip, int Port, string Username, string? Password);
+
+    private static object DesktopOptions(SshSession session) => new { host = session.Host, observedEgress = session.Server?.ObservedEgressIp };
+
+    public static Task<DesktopCredentials> ReadDesktopCredentialsAsync(SshSession session, CancellationToken ct) =>
+        session.RequestAsync<DesktopCredentials>("desktop_credentials", DesktopOptions(session), ct);
+
     private static string? FindFreeRdp()
     {
         string bundledDir=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"..","RDP"));
@@ -271,10 +279,11 @@ internal sealed class MacClients(string directory)
             keyboardMode,
             macOsOverride);
     }
-    public async Task<string?> DesktopAsync(SshSession session,DesktopResolution resolution,RdpDisplayPreferences display,CancellationToken ct)
+    public async Task<string?> DesktopAsync(SshSession session, DesktopResolution resolution,
+        RdpDisplayPreferences display, CancellationToken ct)
     {
-        if(session.Server?.DesktopReady!=true)throw new InvalidOperationException("请先安装虚拟桌面。");
-        var account=await session.RequestAsync<AccountInfo>("account_info",null,ct);
+        if (session.Server?.DesktopReady != true)
+            throw new DesktopNotReadyException();
         var mode=display.ReadMode();
         bool fullscreen=display.ReadFullscreen();
         var keyboardMode=display.ReadKeyboardMode();
@@ -295,16 +304,17 @@ internal sealed class MacClients(string directory)
         string? freeRdp=clientPreference==RdpClientPreference.WindowsApp?null:FindFreeRdp();
         if(clientPreference==RdpClientPreference.FreeRdp&&freeRdp==null)
             throw new InvalidOperationException("未找到 FreeRDP（sdl-freerdp），请先执行 brew install freerdp 或切换为 Windows App。");
-        var endpoint=await session.PrepareRemoteDesktopAsync(account.Username,freeRdp!=null,ct);
 
         if(freeRdp!=null)
         {
+            var account=await session.RequestAsync<AccountInfo>("account_info",null,ct);
+            var tunnelEndpoint=await session.PrepareRemoteDesktopAsync(account.Username,true,ct);
             int effectiveScale=RdpDisplayConstants.IsSupportedScale(session.Server.DesktopScale)
                 ?session.Server.DesktopScale
                 :desiredScale;
             HostDisplayMetrics? hostDisplay=HostDisplayMetrics.DetectPrimary();
             string[] freeRdpArgs=FreeRdpArguments(
-                endpoint,
+                tunnelEndpoint,
                 account,
                 resolution,
                 mode,
@@ -379,24 +389,43 @@ internal sealed class MacClients(string directory)
             return null;
         }
 
-        string folder=Path.Combine(directory,"Desktops");
+        var endpoint = await session.RequestAsync<DesktopEndpoint>("desktop_public", DesktopOptions(session), ct);
+        await SshSession.VerifyPublicRemoteDesktopAsync(endpoint.Ip, endpoint.Port, endpoint.CertificateFingerprint, ct);
+        string folder = Path.Combine(directory, "Desktops");
         Directory.CreateDirectory(folder);
         if(OperatingSystem.IsMacOS())File.SetUnixFileMode(folder,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
-        string path=Path.Combine(folder,$"Safe Code-{endpoint.ProfileId}.rdp");
-        string content=RdpLaunchBuilder.BuildRdpFileContent(endpoint,account,resolution.Width,resolution.Height,mode,fullscreen);
-        string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
+        string profileId = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(session.Fingerprint + "|" + endpoint.Ip + "|" + endpoint.Username)))[..20];
+        string path = Path.Combine(folder, "Safe Code-" + profileId + ".rdp");
+        string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            var options=new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None};
-            if(!OperatingSystem.IsWindows())options.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
-            using(var writer=new StreamWriter(temp,new UTF8Encoding(false),options))
-            {
-                writer.Write(content);
-            }
-            File.Move(temp,path,true);
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+            if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            using (var writer = new StreamWriter(temp, new UTF8Encoding(false), options) { NewLine = "\r\n" })
+                foreach (string line in DesktopSettings(endpoint, resolution, mode, fullscreen))
+                    writer.WriteLine(line);
+            File.Move(temp, path, true);
             MacFiles.Protect(path);
+            return path;
         }
-        finally{try{if(File.Exists(temp))File.Delete(temp);}catch{}}
-        return path;
+        finally { try { if (File.Exists(temp)) File.Delete(temp); } catch { } }
     }
+
+    internal static string[] DesktopSettings(DesktopEndpoint endpoint, DesktopResolution resolution,
+        RdpResizeMode mode, bool fullscreen) =>
+    [
+        $"full address:s:{endpoint.Ip}:{endpoint.Port}",
+        "username:s:" + endpoint.Username,
+        "prompt for credentials:i:1",
+        "screen mode id:i:" + (fullscreen ? 2 : 1),
+        "dynamic resolution:i:" + (mode == RdpResizeMode.Dynamic ? 1 : 0),
+        "smart sizing:i:" + (mode == RdpResizeMode.Scale ? 1 : 0),
+        "desktopwidth:i:" + resolution.Width,
+        "desktopheight:i:" + resolution.Height,
+        "authentication level:i:2",
+        "redirectclipboard:i:1",
+        "bandwidthautodetect:i:1",
+        "networkautodetect:i:1"
+    ];
 }

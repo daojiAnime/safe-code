@@ -1,6 +1,49 @@
 using SafeCode.Core;
 using System.Net.Sockets;
 using System.Text.Json;
+using SafeCode.Desktop;
+using Renci.SshNet.Common;
+using Renci.SshNet.Messages.Transport;
+
+if (args is ["feedback-recovery"])
+{
+    var page = new MainPageRecovery();
+    void Check(MainPageAction expected, bool visible = true)
+    {
+        if (page.Next(visible) != expected) throw new Exception("Unexpected main page recovery action: " + expected);
+    }
+    Check(MainPageAction.None);
+    page.Failed(); page.Failed();
+    Check(MainPageAction.None, visible: false);
+    Check(MainPageAction.Reload); Check(MainPageAction.None);
+    page.Failed();
+    Check(MainPageAction.ShowError); Check(MainPageAction.None);
+    page.WindowShown();
+    Check(MainPageAction.Reload);
+    page.Failed(); page.Loaded();
+    Check(MainPageAction.None);
+    Console.WriteLine("Main window: hidden, duplicate, retry, persistent failure, tray restore and successful navigation OK");
+
+    foreach (var (error, detail) in new (Exception, string)[] {
+        (new SocketException((int)SocketError.HostNotFound), "主机名"),
+        (new SocketException((int)SocketError.ConnectionRefused), "拒绝连接"),
+        (new SocketException((int)SocketError.NetworkUnreachable), "无法到达"),
+        (new SocketException((int)SocketError.TimedOut), "超时"),
+        (new SshConnectionException("fixture", new SocketException((int)SocketError.ConnectionReset)), "中断"),
+        (new SshConnectionException("fixture", DisconnectReason.TooManyConnections), "连接数已满"),
+        (new SshConnectionException("fixture", DisconnectReason.KeyExchangeFailed), "协议协商"),
+        (new SshConnectionException("fixture"), "SSH 登录未完成"),
+        (new SshAuthenticationException("fixture"), "认证失败"),
+        (new SshConnectionException("Host key could not be verified"), "主机密钥校验失败"),
+        (new SshSetupConnectionException("上传部署模块", new SocketException((int)SocketError.ConnectionReset)), "SSH 已通过认证")
+    })
+        if (!ConnectionErrors.Describe(error).Contains(detail)) throw new Exception("Missing SSH diagnosis: " + detail);
+    Console.WriteLine("SSH: socket, nested socket, handshake, trust, login and post-authentication errors OK");
+    var rejected = new SshConnectionException("fixture", DisconnectReason.HostKeyNotVerifiable);
+    if (ConnectionErrors.CanRetry(rejected) || !ConnectionErrors.Describe(rejected).Contains("主机密钥校验失败"))
+        throw new Exception("Host key rejection must require manual review.");
+    return 0;
+}
 
 if(args.Length>1&&args[0]=="algorithm-fixture"){
     using var doc=JsonDocument.Parse(File.ReadAllText(args[1]));var c=doc.RootElement;

@@ -1,7 +1,7 @@
 'use strict';
 
 (() => {
-  const main = document.querySelector('main');
+  let main = document.querySelector('main');
   const header = main.querySelector('.gateway-header');
   const select = header.querySelector('#gateway-selector');
   const gear = header.querySelector('.mg-gear');
@@ -69,8 +69,24 @@
   const steps = [...dialog.querySelectorAll('[data-step]')];
   const titles = {loading: '多网关管理', home: '多网关管理', create: '生成绑定码',
     review: '确认使用激活码', issued: '绑定码已生成', pair: '绑定设备'};
-  const remoteMatch = /^#gateway=([a-f0-9]{32})$/.exec(location.hash);
-  const pageGateway = remoteMatch?.[1] || (location.hash === '#gateways' ? 'all' : 'local');
+  let pageGateway = gatewayRoute();
+  let managing = pageGateway !== 'all';
+  const controls = select.parentElement;
+
+  let unboundLocal = false;
+  let directoryRequest = 0;
+  let lastDisplayedRequest = 0;
+  if (pageGateway !== 'local') {
+    const waiting = new Option(pageGateway === 'all' ? '全部网关' : '已绑定网关（等待读取名称）', pageGateway);
+    waiting.disabled = true;
+    select.add(waiting);
+    select.value = pageGateway;
+    if (pageGateway === 'all') {
+      main.classList.add('mg-remote');
+      panel.hidden = false;
+      panel.textContent = '等待读取网关列表…';
+    }
+  }
 
   async function call(action, data = {}) {
     const result = await rpc('safeCodeApi.manage', {action, ...data});
@@ -152,10 +168,20 @@
   function display() {
     if (!directory) return;
     const selected = directory.children.find(gateway => gateway.id === select.value);
-    const summary = select.value === 'all' || (selected && selected.scope !== 'manage');
+    const summary = pageGateway === 'all' || (pageGateway !== 'local' && selected?.scope !== 'manage');
+    const canManage = !summary;
+    if (managing !== canManage) {
+      replaceDashboard();
+      managing = canManage;
+      if (managing) dashboard.start();
+    }
     panel.hidden = !summary;
     main.classList.toggle('mg-remote', Boolean(summary));
     if (!summary) return;
+    if (pageGateway !== 'all' && !selected) {
+      panel.textContent = '当前网关授权已失效。';
+      return;
+    }
     const list = select.value === 'all'
       ? [directory.self, ...directory.children]
       : directory.children.filter((gateway) => gateway.id === select.value);
@@ -168,11 +194,10 @@
     panel.replaceChildren(...cards);
   }
 
-  async function load() {
-    directory = await call('multi.list');
+  function renderDirectory() {
     select.replaceChildren(
       new Option('本机网关 · ' + (directory.self.address || directory.self.name), 'local'),
-      ...(directory.children.length ? [new Option('全部网关', 'all')] : []),
+      ...(directory.children.length || pageGateway === 'all' ? [new Option('全部网关', 'all')] : []),
       ...directory.children.map((entry) => new Option([entry.name, entry.address].filter(Boolean).join(' · '), entry.id)),
     );
     if ([...select.options].some(option => option.value === pageGateway)) {
@@ -186,11 +211,74 @@
     display();
   }
 
-  function openGateway(gateway) {
-    const hash = gateway === 'local' ? '' : gateway === 'all' ? 'gateways' : 'gateway=' + gateway;
-    location.hash = hash;
-    location.reload();
+  async function load() {
+    const request = ++directoryRequest;
+    let result;
+    try {
+      result = await call('multi.list');
+    } catch (error) {
+      if (request === directoryRequest) {
+        unboundLocal = !directory && pageGateway === 'local' && error.status === 401;
+        if (directory && (error.status === 401 || error.status === 403)) {
+          lastDisplayedRequest = request;
+          directory = {self: directory.self, children: []};
+          renderDirectory();
+        }
+      }
+      throw error;
+    }
+    if (request < lastDisplayedRequest) return;
+    lastDisplayedRequest = request;
+    unboundLocal = false;
+    directory = result;
+    renderDirectory();
   }
+
+  function replaceDashboard() {
+    dashboard.stop();
+    const body = gatewayTemplate.cloneNode(true);
+    main = body.querySelector('main');
+    const heading = main.querySelector('.gateway-header');
+    heading.querySelector('.gateway-target').replaceWith(controls);
+    heading.after(panel);
+    main.append(dialog);
+    document.body.replaceWith(body);
+    dashboard = mountGatewayDashboard(body, pageGateway);
+  }
+
+  function openGateway(gateway) {
+    location.hash = gateway === 'local' ? '' : gateway === 'all' ? 'gateways' : 'gateway=' + gateway;
+  }
+
+  window.addEventListener('hashchange', () => {
+    const next = gatewayRoute();
+    if (next === pageGateway) return;
+    if (busy || dashboard.busy) {
+      openGateway(pageGateway);
+      select.value = pageGateway;
+      return;
+    }
+    pageGateway = next;
+    if (dialog.open) dialog.close();
+    replaceDashboard();
+    const entry = directory?.children.find(item => item.id === next);
+    managing = next === 'local' || (next !== 'all' && (!directory || entry?.scope === 'manage'));
+    select.value = next;
+    if (directory && select.value === next) display();
+    else if (directory) renderDirectory();
+    else {
+      if (![...select.options].some(option => option.value === next)) {
+        select.add(new Option(next === 'all' ? '全部网关' : '已绑定网关（等待读取名称）', next));
+      }
+      select.value = next;
+      panel.hidden = managing;
+      main.classList.toggle('mg-remote', !managing);
+      if (!managing) panel.textContent = '等待读取网关列表…';
+    }
+    if (managing) dashboard.start();
+    select.focus({preventScroll:true});
+    if (location.hash === '#directory') gear.click();
+  });
 
   function submit(step, work) {
     const form = find('[data-step="' + step + '"]');
@@ -219,11 +307,11 @@
       show('home');
     } catch (error) {
       if (error.status === 401) {
-        if (Number.isInteger(snapshot?.gatewayRevision) && snapshot.gatewayRevision < 34) {
+        if (Number.isInteger(dashboard.revision) && dashboard.revision < 34) {
           note('请先在网关设置中更新网关，再使用多网关绑定。', true);
         } else show('home');
       } else {
-        const older = Number.isInteger(snapshot?.gatewayRevision) && snapshot.gatewayRevision < 29;
+        const older = Number.isInteger(dashboard.revision) && dashboard.revision < 29;
         note(older ? '请先回到网关设置，点击「更新网关」，再打开多网关管理。' : error.message, true);
       }
     }
@@ -276,8 +364,10 @@
     const result = await call('multi.claim', {code: form.elements.code.value.trim()});
     dialog.close();
     openGateway(result.id);
+    void load().catch(() => {});
   });
   dialog.addEventListener('close', () => {
+    if (managing && location.hash === '#directory') dashboard.start();
     find('.mg-result').value = '';
     find('.mg-context').hidden = true;
     for (const form of dialog.querySelectorAll('form')) form.reset();
@@ -285,5 +375,5 @@
   });
   if (location.hash === '#directory') gear.click();
   else load().catch(() => {});
-  setInterval(() => { if (directory && document.visibilityState === 'visible') load().catch(() => {}); }, 30000);
+  setInterval(() => { if (!unboundLocal && document.visibilityState === 'visible') load().catch(() => {}); }, 30000);
 })();

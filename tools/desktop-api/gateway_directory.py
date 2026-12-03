@@ -31,7 +31,7 @@ REMOTE_FIELDS = {
     'update': {'id', 'note', 'rpm', 'budget_cents', 'allowed_models', 'expires_at'},
     'revoke': {'id'}, 'delete': {'id'}, 'set_concurrency': {'concurrency'},
     'set_key_queue': {'enabled'},
-    'set_prompt_review': {'enabled', 'provider', 'model', 'deepseek_key', 'language_replacement'},
+    'set_prompt_review': {'enabled', 'provider', 'model', 'deepseek_key', 'language_replacement', 'answer_translation'},
 }
 
 
@@ -97,6 +97,78 @@ def encode(box, aad, value, prefix=b''):
 
 def decode(box, aad, data):
     return json.loads(box.decrypt(data[:12], data[12:], aad))
+
+
+# The authority reserves each job ID for one minute. The sender's retries
+# stay inside that lifetime and always use the same encrypted request.
+ISSUE_WAIT_SECONDS = 48
+ISSUE_ADMIN_TIMEOUT = 60
+ISSUE_RECEIPT_RETRY_SECONDS = 25
+
+
+def is_remote_issue(request):
+    return isinstance(request, dict) and request.get('action') == 'issue' and 'gateway_target' in request
+
+
+def remote_issue(post, sender, target, request, *, error_type=DirectoryError, pause=time.sleep):
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+    check_operation(request)
+    public = post('/v1/manage/target', {'gateway': target})['public']
+    job = secrets.token_hex(16)
+    context = f'SafeCode admin v1 {job} {sender} {target}'.encode()
+    key = X25519PrivateKey.generate()
+    box = envelope(key, base64.b64decode(public, validate=True), context)
+    sealed = encode(box, context + b' request', request, public_bytes(key))
+    submission = {'gateway': target, 'id': job, 'sealed': sealed}
+    deadline = time.monotonic() + ISSUE_WAIT_SECONDS
+    uncertain = '暂未收到远程发 Key 的回执。请先刷新对方网关的密钥列表，核对后再决定是否重试。'
+    try:
+        post('/v1/manage/submit', submission)
+    except error_type as first:
+        if first.status < 500:
+            raise
+        pause(.5)
+        try:
+            post('/v1/manage/submit', submission)
+        except error_type as retry:
+            # An ambiguous first attempt may have created the job already.
+            if retry.status < 500 and retry.status not in (409, 429):
+                raise
+    while time.monotonic() < deadline:
+        try:
+            reply = post('/v1/manage/wait', {'id': job})['sealed']
+        except error_type as error:
+            if error.status == 404:
+                break
+            if error.status < 500:
+                raise
+        else:
+            if reply:
+                try:
+                    return decode(box, context + b' response', base64.b64decode(reply, validate=True))
+                except (InvalidTag, ValueError, TypeError):
+                    raise error_type(502, '远程发 Key 的回执未通过校验。') from None
+        pause(.5)
+    raise error_type(504, uncertain)
+
+
+def publish_issue_receipt(post, job, sealed, *, error_type=DirectoryError, pause=time.sleep):
+    payload = {'id': job, 'sealed': sealed}
+    deadline = time.monotonic() + ISSUE_RECEIPT_RETRY_SECONDS
+    while True:
+        try:
+            post('/v1/manage/result', payload)
+            return
+        except error_type as error:
+            if error.status == 409:
+                # The worker already claimed this job. A prior upload can have
+                # succeeded even when the connection closed before its reply.
+                return
+            if error.status < 500 or time.monotonic() >= deadline:
+                raise
+        pause(.5)
 
 
 class GatewayDirectory:
@@ -175,6 +247,8 @@ class GatewayDirectory:
         return {'value': value}
 
     def remote(self, target, request):
+        if request['action'] == 'issue':
+            return remote_issue(self.post, self.keys()[0], target, request, pause=self.stop.wait)
         from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
         public = self.post('/v1/manage/target', {'gateway': target})['public']
         job = secrets.token_hex(16)
@@ -211,7 +285,11 @@ class GatewayDirectory:
             value = {'value': self.manage(request)}
         except (KeyError, TypeError, ValueError, OSError) as error:
             value = {'error': str(error)}
-        self.post('/v1/manage/result', {'id': job['id'], 'sealed': encode(box, context + b' response', value)})
+        sealed = encode(box, context + b' response', value)
+        if isinstance(request, dict) and request.get('action') == 'issue':
+            publish_issue_receipt(self.post, job['id'], sealed, pause=self.stop.wait)
+        else:
+            self.post('/v1/manage/result', {'id': job['id'], 'sealed': sealed})
 
     def snapshot(self):
         report = self.manage({'action':'list', 'details':True})
@@ -264,22 +342,27 @@ def installed_directory(root, request):
         return None
     program = """import json, sys
 from pathlib import Path
-sys.path.insert(0, str(Path(sys.argv[1]).parent))
+sys.path[:0] = [str(Path(sys.argv[1]).parent), sys.argv[4]]
 from connector import Connector, RemoteError
+from gateway_directory import DirectoryError, remote_issue
 client = Connector(Path(sys.argv[2]))
 if client.source.resolve() != Path(sys.argv[3]).resolve():
     raise ValueError('Gateway identity is associated with another instance.')
 request = json.load(sys.stdin)
 try:
     target = request.pop('gateway_target', None)
-    result = client.manage(target, request) if target else {'value': client.browser(request)}
-except RemoteError as error:
+    if target and request.get('action') == 'issue':
+        result = remote_issue(client.call, client.device, target, request, error_type=RemoteError)
+    else:
+        result = client.manage(target, request) if target else {'value': client.browser(request)}
+except (RemoteError, DirectoryError) as error:
     result = {'error': str(error), 'status': error.status}
 print(json.dumps(result))
 """
     result = subprocess.run([sys.executable, '-I', '-B', '-c', program, str(script), str(state),
-                             str(root / 'admin.sock')], input=json.dumps(request), capture_output=True,
-                            timeout=24, text=True)
+                             str(root / 'admin.sock'), str(Path(__file__).resolve().parent)],
+                            input=json.dumps(request), capture_output=True,
+                            timeout=ISSUE_ADMIN_TIMEOUT if is_remote_issue(request) else 24, text=True)
     if result.returncode:
         raise DirectoryError(503, '现有网关登记暂不可用，请检查连接器状态。')
     return json.loads(result.stdout)

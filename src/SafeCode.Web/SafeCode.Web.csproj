@@ -3,8 +3,8 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Version>0.4.21-debian13</Version>
-    <InformationalVersion>0.4.21-debian13</InformationalVersion>
+    <Version>0.4.39-debian13</Version>
+    <InformationalVersion>0.4.39-debian13</InformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
   <ItemGroup>
@@ -14,7 +14,9 @@
     <Compile Include="../Shared/DeviceReturnPath.cs" Link="Shared/DeviceReturnPath.cs" />
     <Compile Include="../Shared/DesktopKeyAccess.cs" Link="Shared/DesktopKeyAccess.cs" />
     <Compile Include="../Shared/DesktopWebHistory.cs" Link="Shared/DesktopWebHistory.cs" />
+    <Compile Include="../Shared/DesktopLegacyHistory.cs" Link="Shared/DesktopLegacyHistory.cs" />
     <Compile Include="../Shared/GatewayDiagnostic.cs" Link="Shared/GatewayDiagnostic.cs" />
+    <Compile Include="../Shared/SavedLoginStore.cs" Link="Shared/SavedLoginStore.cs" />
     <Compile Include="../SafeCode.Desktop/ClientServices.cs" Link="Shared/ClientServices.cs" />
     <Compile Include="../SafeCode.Desktop/DiagnosticTrace.cs" Link="Shared/DiagnosticTrace.cs" />
     <Compile Include="../SafeCode.Desktop/ReleaseNumber.cs" Link="Shared/ReleaseNumber.cs" />

@@ -1,7 +1,7 @@
 ﻿; 本地构建单个离线安装文件；不发布任何内容。
-#define AppVersion "0.4.21"
+#define AppVersion "0.4.39"
 #ifndef AppSource
-  #define AppSource "..\dist\SafeCode-0.4.21-win-x64"
+  #define AppSource "..\dist\SafeCode-0.4.39-win-x64"
 #endif
 #ifndef RuntimeSource
   #define RuntimeSource "..\.local\installer\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
@@ -13,7 +13,7 @@
 AppId={{C219972F-04EC-4647-92E0-1F93DB8DDE29}
 AppName=Safe Code
 AppVersion={#AppVersion}
-VersionInfoVersion=0.4.21.0
+VersionInfoVersion=0.4.39.0
 AppPublisher=Safe Code
 DefaultDirName={localappdata}\Programs\Safe Code
 DefaultGroupName=Safe Code
@@ -43,6 +43,10 @@ Type: dirifempty; Name: "{app}\Payloads\claude"
 [Files]
 Source: "{#AppSource}\*"; DestDir: "{app}"; Excludes: "\Payloads\claude\*,\Web\guide.html,\Web\guide.js,\licenses\Claude-Code.txt"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#RuntimeSource}"; DestDir: "{tmp}"; DestName: "WebView2-offline.exe"; Flags: deleteafterinstall
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\safecode"; ValueType: string; ValueData: "URL:SafeCode"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\safecode"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\safecode\shell\open\command"; ValueType: string; ValueData: """{app}\SafeCode.exe"" --website-trial ""%1"""
 [Icons]
 Name: "{userdesktop}\Safe Code"; Filename: "{app}\SafeCode.exe"; IconFilename: "{app}\Icons\safe-code-shortcut.ico"; IconIndex: 0
 Name: "{userprograms}\Safe Code"; Filename: "{app}\SafeCode.exe"; IconFilename: "{app}\Icons\safe-code-shortcut.ico"; IconIndex: 0

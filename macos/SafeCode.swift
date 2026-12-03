@@ -4,7 +4,7 @@ import Security
 import UserNotifications
 
 private let bundleID = "org.safecode.desktop"
-private let safeCodeVersion = "0.4.21"
+private let safeCodeVersion = "0.4.39"
 private enum AppError: LocalizedError {
     case message(String)
     case keychainCancelled
@@ -25,6 +25,9 @@ private func json(_ value: Any) -> String {
 }
 private func jsString(_ value: String) -> String { String(json([value]).dropFirst().dropLast()) }
 private func keychainSecret(allowPrompt: Bool, allowCreate: Bool) throws -> Data {
+    if let digest=Bundle.main.object(forInfoDictionaryKey:"SafeCodeLocalKeychainReaderSHA256") as? String {
+        return try readThroughLocalTrialHelper(digest:digest,allowPrompt:allowPrompt)
+    }
     if !allowPrompt {
         // Existing keys use the macOS login keychain, which has its own interaction setting.
         var previous = DarwinBoolean(false)
@@ -56,7 +59,25 @@ private func readKeychainSecret(allowCreate: Bool) throws -> Data {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     private var window: NSWindow!
+    private var pendingWebsiteTrial: String?
     private var web: WKWebView!
+    func application(_ application:NSApplication,open urls:[URL]) {
+        let prefix="safecode://trial/open/"
+        guard urls.count==1, let url=urls.first?.absoluteString, url.hasPrefix(prefix) else{return}
+        let code=String(url.dropFirst(prefix.count))
+        guard code.utf8.count==43, code.range(of:"^[A-Za-z0-9_-]{43}$",options:.regularExpression) != nil else{return}
+        pendingWebsiteTrial=code
+        if web != nil { showMain(); presentWebsiteTrial() }
+    }
+    private func presentWebsiteTrial() {
+        guard let code=pendingWebsiteTrial, web?.url?.standardizedFileURL==index.standardizedFileURL else{return}
+        web.evaluateJavaScript("typeof window.safeCodeWebsiteTrial === 'function'") { [weak self] ready,_ in
+            guard let self=self, ready as? Bool==true, self.pendingWebsiteTrial==code,
+                self.web.url?.standardizedFileURL==self.index.standardizedFileURL else{return}
+            self.pendingWebsiteTrial=nil
+            self.web.evaluateJavaScript("void window.safeCodeWebsiteTrial('\(code)')")
+        }
+    }
     private var backend: Process?
     private var stdin: FileHandle?
     private var readBuffer = Data()
@@ -126,6 +147,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                     Task { @MainActor in self?.request("desktopKey.invalidate") { _ in } }
                 }
             }
+            if !isolated {
+                NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didActivateApplicationNotification,
+                    object:nil,queue:.main) { [weak self] event in
+                    let app = event.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                    if app?.bundleIdentifier == "com.anthropic.claudefordesktop" {
+                        Task { @MainActor in self?.wakeHistoryPrefetch() }
+                    }
+                }
+            }
             makeMenu(); makeWindow(); makeStatus()
             if !isolated { notifications.configure { [weak self] in self?.showMain() } }
             if !isolated {
@@ -135,6 +165,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             web.loadFileURL(index,allowingReadAccessTo:resources.appendingPathComponent("Web",isDirectory:true))
             window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true)
         } catch { fail(error.localizedDescription); NSApp.terminate(nil) }
+    }
+    func applicationDidBecomeActive(_ notification: Notification) { wakeHistoryPrefetch() }
+    private func wakeHistoryPrefetch() {
+        guard !isolated, backend != nil else {return}
+        request("desktopKey.prefetchHistory") { _ in }
     }
     private func makeMenu() {
         let main=NSMenu();let app=NSMenu();let root=NSMenuItem();root.submenu=app;main.addItem(root)
@@ -164,6 +199,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         config.userContentController.addUserScript(WKUserScript(source:flag,injectionTime:.atDocumentStart,forMainFrameOnly:true))
         return config
     }
+    private var deferredLayout: (layout: String, wide: Bool)?
+    func windowDidResize(_ notification: Notification) {
+        guard let resized = notification.object as? NSWindow, resized === window,
+              let next = deferredLayout, !window.styleMask.contains(.fullScreen), !window.isZoomed else { return }
+        resizeMainWindow(layout: next.layout, wide: next.wide)
+    }
+    func windowDidExitFullScreen(_ notification: Notification) { windowDidResize(notification) }
+
+    private func resizeMainWindow(layout: String, wide: Bool) {
+        if window.styleMask.contains(.fullScreen) || window.isZoomed {
+            deferredLayout = (layout, wide)
+            return
+        }
+        deferredLayout = nil
+        guard let area = window.screen?.visibleFrame else { return }
+        let size: NSSize
+        switch layout {
+        case "connecting": size = NSSize(width: 535, height: 66)
+        case "failed": size = NSSize(width: 535, height: 128)
+        case "identity": size = NSSize(width: 520, height: 350)
+        case "api": size = NSSize(width: 660, height: 495)
+        default: size = wide ? NSSize(width: 820, height: 660) : NSSize(width: 360, height: 536)
+        }
+        let old = window.frame
+        let compact = layout == "connecting" || layout == "failed" || layout == "identity"
+        window.contentMinSize = NSSize(width: 360, height: compact ? size.height : 460)
+        var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
+        frame.size.width = min(frame.width, area.width)
+        frame.size.height = min(frame.height, area.height)
+        frame.origin.x = min(max(old.midX - frame.width / 2, area.minX), area.maxX - frame.width)
+        frame.origin.y = min(max(old.midY - frame.height / 2, area.minY), area.maxY - frame.height)
+        window.setFrame(frame, display: true)
+    }
+
     private func makeWindow() {
         window=NSWindow(contentRect:NSRect(x:0,y:0,width:360,height:536),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         window.title=isolated ? "Safe Code · 隔离预览":"Safe Code";window.minSize=NSSize(width:360,height:500);window.center();window.delegate=self;window.isReleasedWhenClosed=false
@@ -293,11 +362,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             case "logs":web.evaluateJavaScript("window.safeCodeNativeLogs?.("+json(message["lines"] ?? [])+")",completionHandler:nil)
             case "status":updateStatus(message)
             case "updateProgress":(servicesWeb ?? web).evaluateJavaScript("window.safeCodeUpdateProgress?.(\(message["done"] ?? 0),\(message["total"] ?? 0))",completionHandler:nil)
-            case "bashDetail":
-                if let session=message["session"] as? String, let call=message["call"] as? String {
-                    showMain()
-                    web.evaluateJavaScript("window.safeCodeBashDetail?.("+jsString(session)+","+jsString(call)+")",completionHandler:nil)
-                }
             case "openUrl":if let raw=message["url"] as? String{openURL(raw)}
             case "openFile":if let raw=message["path"] as? String{openFile(raw)}
             default:break
@@ -342,7 +406,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         }
         guard message.webView===web else{return}
         switch op {
+        case "desktop.credentials" where smokeOutput != nil:
+            answer(id,["ip":"203.0.113.24","port":3389,"username":"demo-workspace","password":"Demo-Password-Only"])
+        case "desktop":
+            openRemoteDesktop(replyID:id)
         case "login.restoreAvailable":answer(id,!isolated && encryptionKey==nil && hasSavedLogin)
+        case "login.servers":
+            guard !isolated && hasSavedLogin else { answer(id,[] as [Any]); return }
+            withUnlockedSecrets(replyID:id,diagnostic:.loginRestore){self.request(op,args,completion:$0)}
         case "login.restoreSaved":
             guard !isolated && hasSavedLogin else{answer(id);return}
             withUnlockedSecrets(replyID:id,diagnostic:.loginRestore){self.request("login.restoreSaved",completion:$0)}
@@ -353,7 +424,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                     self.withUnlockedSecrets(replyID:id,diagnostic:.accountCustomization){self.request(op,args,completion:$0)}
                 }else{self.answer(id,with:result)}
             }
-        case "desktopKey.list","desktopKey.save":
+        case "desktopKey.list","desktopKey.save","desktopKey.websiteTrial":
             withUnlockedSecrets(replyID:id,diagnostic:.desktopKeyRestore){self.request(op,args,completion:$0)}
         case "account.draft.save","desktopKey.enable":
             withUnlockedSecrets(replyID:id,diagnostic:op=="desktopKey.enable" ? .desktopKeyEnable : .accountCustomization){self.request(op,args,completion:$0)}
@@ -413,10 +484,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             reconcileDialogs()
             answer(id,true)
         case "window.resize":
-            let wide=args["wide"] as? Bool ?? false
-            let api=args["layout"] as? String == "api"
-            window.setContentSize(NSSize(width:api ? 660:(wide ? 740:360),height:api ? 495:(wide ? 634:536)))
-            window.center();answer(id,true)
+            resizeMainWindow(layout:args["layout"] as? String ?? "",wide:args["wide"] as? Bool ?? false)
+            answer(id,true)
         case "window.drag":if let event=NSApp.currentEvent,event.type == .leftMouseDown {window.performDrag(with:event)};answer(id,true)
         case "window.minimize":window.miniaturize(nil);answer(id,true)
         case "window.maximize":window.zoom(nil);answer(id,true)
@@ -428,8 +497,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         case "window.gateway.open":openGateway(id)
         case "connect","preview.begin","connection.disconnect":
             guard !gatewayMutationPending && !gatewayOpening else{answer(id,error:"请等待当前网关操作完成。");return}
-            gatewayWindow?.close()
-            send(body)
+            if op == "connection.disconnect" && args["switching"] as? Bool == true {
+                request(op,args){ [weak self] result in
+                    if case .success = result { self?.gatewayWindow?.close() }
+                    self?.answer(id,with:result)
+                }
+            } else {
+                gatewayWindow?.close()
+                send(body)
+            }
         case "services.consent","services.confirm","diagnostics.consent","updates.check":serviceRequest(op,args,id:id,from:web)
         case "mount.status.open":toggleStatus();answer(id,true)
         case "open":openURL(args["url"] as? String ?? "");answer(id,true)
@@ -522,7 +598,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         func launch() {
             let freshLaunch = NSRunningApplication.runningApplications(withBundleIdentifier:bundleID).allSatisfy { $0.isTerminated }
             request("claudeDesktop.prepare",["syncHistory":freshLaunch],
-                    deadline:(freshLaunch ? 660 : 30,"桌面启动检查或历史同步超时，请确认 SafeCode 接入状态。")){result in
+                    deadline:(freshLaunch ? 660 : 55,"桌面启动检查或历史同步超时，请确认 SafeCode 接入状态。")){result in
                 guard case .success(let value)=result,let since=value as? NSNumber else {
                     if case .failure(let error)=result {self.answer(id,error:error.localizedDescription)}
                     else {self.answer(id,error:"未能确认 SafeCode 网关状态。")}
@@ -547,7 +623,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         }
         let apps=NSRunningApplication.runningApplications(withBundleIdentifier:bundleID).filter{!$0.isTerminated}
         guard restart && !apps.isEmpty else {launch();return}
-        request("claudeDesktop.prepare",deadline:(30,"检查本机网关超时，请确认 SafeCode 接入状态。")){result in
+        request("claudeDesktop.prepare",deadline:(55,"检查本机网关超时，请确认 SafeCode 接入状态。")){result in
             guard case .success=result else {self.answer(id,with:result);return}
             for app in apps {_=app.terminate()}
             let deadline=Date().addingTimeInterval(15)
@@ -639,8 +715,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
     private func presentGateway(context:String?) {
         let visible=dialogHost.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x:0,y:0,width:1100,height:730)
-        let width=min(1100,visible.width-24)
-        let size=NSSize(width:width,height:min(670,visible.height-36,width * 0.72))
+        let width=min(1180,visible.width-24)
+        let size=NSSize(width:width,height:min(730,visible.height-36,width * 0.72))
         let panel=NSWindow(contentRect:NSRect(origin:.zero,size:size),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         panel.title="Safe Code API · 网关管理"
         panel.contentMinSize=NSSize(width:min(805,size.width),height:min(400,size.height))
@@ -651,6 +727,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             self.manageGateway(action,args,reply:reply)
         }
         panel.contentViewController=content
+        panel.setContentSize(size)
         gatewayContext=context
         gatewayPanel=content
         gatewayWindow=panel
@@ -662,7 +739,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private func isGatewayPage(_ url:URL) -> Bool {
         guard url.isFileURL,url.standardizedFileURL.path==gatewayPage.standardizedFileURL.path,url.query==nil else{return false}
         guard let fragment=url.fragment else{return true}
-        return fragment=="directory" || fragment=="gateways" || fragment.range(of:"^gateway=[a-f0-9]{32}$",options:.regularExpression) != nil
+        return fragment.isEmpty || fragment=="directory" || fragment=="gateways" || fragment.range(of:"^gateway=[a-f0-9]{32}$",options:.regularExpression) != nil
     }
     private func showGatewayDirectory() {
         guard let panel=gatewayWindow,!gatewayMutationPending else{return}
@@ -681,9 +758,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         if smokeOutput != nil {
             switch action {
             case "multi.list":
-                reply(.success(["value":["self":["id":String(repeating:"a",count:32),"address":"192.0.2.1"],"children":[]]]))
+                let child = ["id":String(repeating:"b",count:32),"name":"子网关","scope":"manage","address":"192.0.2.2"]
+                reply(.success(["value":["self":["id":String(repeating:"a",count:32),"address":"192.0.2.1"],"children":[child]]]))
             case "list":
-                let key: [String: Any] = ["id":String(repeating:"a",count:64),"note":"工作笔记本","enabled":true,"rpm":0,
+                let remote = args["gateway_target"] as? String == String(repeating:"b",count:32)
+                let key: [String: Any] = ["id":String(repeating:"a",count:64),"note":remote ? "子网关工作站" : "工作笔记本","enabled":true,"rpm":0,
                     "requests":42,"tokens":243810,"cost_nanos":104_300_000,"last_used":1795225500]
                 let event: [String: Any] = ["key_id":key["id"] ?? "", "model":"claude-example", "at":1795225500,
                     "outcome":"success", "status":200, "wait_ms":82, "duration_ms":1600, "tokens":18]
@@ -730,13 +809,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             view.evaluateJavaScript(check) { [weak self] value,_ in self?.answer(id,value as? Bool ?? false) }
             return
         }
+        if let target = args["switchTarget"] as? String, let view = gatewayWeb, smokeOutput != nil {
+            let script = """
+            document.querySelector('dialog.mg-dialog[open]')?.close();
+            const selector = document.querySelector('#gateway-selector');
+            const initial = performance.timeOrigin;
+            const start = performance.now();
+            selector.value = target;
+            selector.dispatchEvent(new Event('change'));
+            while (performance.now() - start < 8000) {
+              await new Promise(resolve => setTimeout(resolve, 25));
+              if (document.querySelector('#key-rows tr')?.textContent.includes(expected)) {
+                return {sameDocument: performance.timeOrigin === initial, selected: selector.value, milliseconds: Math.round(performance.now()-start)};
+              }
+            }
+            throw new Error('网关切换后未收到所选目标的数据。');
+            """
+            let child = target == "child"
+            let selected = child ? String(repeating:"b",count:32) : "local"
+            view.callAsyncJavaScript(script, arguments:["target":selected,"expected":child ? "子网关工作站" : "工作笔记本"], in:nil, in:.page) { [weak self] result in
+                switch result {
+                case .success(let value): self?.answer(id, value)
+                case .failure(let error): self?.answer(id, error:error.localizedDescription)
+                }
+            }
+            return
+        }
         guard let content=gatewayPanel else{answer(id,["visible":panel.isVisible]);return}
         if args["createKey"] as? Bool == true {content.createKey()}
         if args["cancelKey"] as? Bool == true,let sheet=panel.attachedSheet {panel.endSheet(sheet,returnCode:.alertSecondButtonReturn)}
         let previous=dialogHost.frame
         let gatewayOrigin=panel.frame.origin
+        if let width=args["width"] as? CGFloat {
+            panel.setContentSize(NSSize(width:width,height:panel.contentRect(forFrameRect:panel.frame).height))
+        }
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let contentSize=panel.contentRect(forFrameRect:panel.frame).size
+        let workArea=dialogHost.screen?.visibleFrame.size ?? contentSize
         if args["move"] as? Bool == true {panel.setFrameOrigin(NSPoint(x:panel.frame.minX+20,y:panel.frame.minY))}
         answer(id,["visible":panel.isVisible,"ready":content.ready,"keyEditor":panel.attachedSheet != nil,
+                   "width":contentSize.width,"height":contentSize.height,"workWidth":workArea.width,"workHeight":workArea.height,
+                   "metricColumns":content.metricColumnOrigins,
                    "native":panel.styleMask.contains(.titled)&&panel.isMovable&&panel.contentViewController===content,
                    "landscape":panel.frame.width>panel.frame.height,"moved":panel.frame.origin != gatewayOrigin,
                    "parentUnmoved":dialogHost.frame==previous])
@@ -768,41 +881,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         NSWorkspace.shared.open(url)
     }
     private func openFile(_ path:String) {
-        let url=URL(fileURLWithPath:path).standardizedFileURL;let root=directory.standardizedFileURL.path+"/"
+        let url=URL(fileURLWithPath:path).standardizedFileURL
+        let root=directory.standardizedFileURL.path+"/"
         let ext=url.pathExtension.lowercased()
-        guard url.path.hasPrefix(root),["rdp","dmg"].contains(ext),FileManager.default.fileExists(atPath:url.path) else{fail("拒绝打开非客户端生成的文件。");return}
-        if ext=="rdp" {openRemoteDesktop(url);return}
+        guard url.path.hasPrefix(root),["rdp","dmg"].contains(ext),FileManager.default.fileExists(atPath:url.path) else{
+            fail("拒绝打开非客户端生成的文件。");return
+        }
         NSWorkspace.shared.open(url)
     }
-    private func openRemoteDesktop(_ document:URL) {
-        let workspace=NSWorkspace.shared
-        let bundleID="com.microsoft.rdc.macos"
-        let roots=[URL(fileURLWithPath:"/Applications",isDirectory:true),
-                   FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications",isDirectory:true)]
-        let installed=roots.flatMap{root in ["Windows App.app","Microsoft Remote Desktop.app"].map{root.appendingPathComponent($0)}}
-        let explicitClient=([workspace.urlForApplication(withBundleIdentifier:bundleID)].compactMap{$0}+installed)
-            .first{Bundle(url:$0)?.bundleIdentifier==bundleID}
-        let showLaunchError: (String)->Void = {[weak self] message in
-            self?.reportNativeFailure(.desktopLaunch){[weak self] issue in
-                self?.fail(message+(issue.map{"\n问题编号："+$0} ?? ""))
-            }
-        }
-        if let client=explicitClient {
-            let config=NSWorkspace.OpenConfiguration();config.activates=true
-            workspace.open([document],withApplicationAt:client,configuration:config){_,error in
-                guard error != nil else{return}
-                DispatchQueue.main.async {
-                    let shared=NSWorkspace.shared
-                    if let fallback=shared.urlForApplication(toOpen:document),fallback.standardizedFileURL != client.standardizedFileURL,Bundle(url:fallback) != nil,shared.open(document) {
-                        return
+    private func openRemoteDesktop(replyID:String) {
+        let installPayload:[String:Any]=["installationRequired":true,"installationURL":"https://apps.apple.com/cn/app/windows-app/id1295203466?mt=12"]
+        if smokeOutput != nil {answer(replyID,installPayload);return}
+        request("desktop"){[weak self] result in
+            guard let self else{return}
+            switch result {
+            case .failure:
+                self.answer(replyID,with:result)
+            case .success(let value):
+                if value is NSNull || (value as? Bool) == true {
+                    self.answer(replyID,true);return
+                }
+                guard let path=value as? String else{self.answer(replyID,error:"未能生成远程桌面配置。");return}
+                let document=URL(fileURLWithPath:path).resolvingSymlinksInPath()
+                let folder=self.directory.appendingPathComponent("Desktops").resolvingSymlinksInPath()
+                guard document.deletingLastPathComponent().path==folder.path,document.pathExtension.lowercased()=="rdp",
+                      FileManager.default.fileExists(atPath:document.path) else{
+                    self.answer(replyID,error:"拒绝打开非客户端生成的远程桌面配置。");return
+                }
+                let workspace=NSWorkspace.shared
+                let identifier="com.microsoft.rdc.macos"
+                let candidates=[
+                    workspace.urlForApplication(withBundleIdentifier:identifier),
+                    URL(fileURLWithPath:"/Applications/Windows App.app"),
+                    FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Windows App.app")
+                ].compactMap{$0}
+                guard let client=candidates.first(where:{
+                    guard let bundle=Bundle(url:$0) else{return false}
+                    return bundle.bundleIdentifier==identifier && bundle.infoDictionary?["CFBundleName"] as? String=="Windows App"
+                }) else {
+                    self.answer(replyID,installPayload);return
+                }
+                let config=NSWorkspace.OpenConfiguration();config.activates=true
+                workspace.open([document],withApplicationAt:client,configuration:config){[weak self] _,error in
+                    DispatchQueue.main.async {
+                        guard let self else{return}
+                        if error==nil {self.answer(replyID,true);return}
+                        let shared=NSWorkspace.shared
+                        if let fallback=shared.urlForApplication(toOpen:document),fallback.standardizedFileURL != client.standardizedFileURL,Bundle(url:fallback) != nil,shared.open(document) {
+                            self.answer(replyID,true);return
+                        }
+                        self.reportNativeFailure(.desktopLaunch){issue in
+                            self.answer(replyID,error:"无法打开 Windows App。"+(issue.map{"\n问题编号："+$0} ?? ""))
+                        }
                     }
-                    showLaunchError("无法打开 Windows App，请确认应用仍可运行。")
                 }
             }
-        }else if let handler=workspace.urlForApplication(toOpen:document),Bundle(url:handler) != nil {
-            if !workspace.open(document) {showLaunchError("无法打开远程桌面配置，请检查默认 RDP 客户端。")}
-        }else {
-            showLaunchError("请先安装支持 RDP 的 macOS 客户端（例如 Windows App、Microsoft Remote Desktop 或 FreeRDP），再打开远程桌面。工作用户密码需在远程桌面客户端自行输入。")
         }
     }
     func windowShouldClose(_ sender:NSWindow) -> Bool {
@@ -887,11 +1020,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         }
     }
     func webView(_ webView:WKWebView,didFinish navigation:WKNavigation!) {
+        if webView===web { presentWebsiteTrial() }
         guard webView===web,smokeOutput != nil,!didRunSmoke else{return};didRunSmoke=true
         DispatchQueue.main.asyncAfter(deadline:.now()+0.5){[weak self] in self?.runSmoke()}
     }
     private func saveSmokeScreenshot(_ name: String, replyID: String) {
-        let views=["notice","login","deployment","maintenance","homepage","desktop-access","gateway","gateway-analysis","gateway-requests","gateway-binding","status","status-key"]
+        let views=["notice","login","connecting","server-switch","deployment","maintenance","homepage","desktop-access","gateway","gateway-analysis","gateway-requests","gateway-binding","gateway-child","status","status-key"]
         guard let output=smokeOutput, views.contains(name) ||
             (name.hasPrefix("dialog-") && name.count <= 48 && name.utf8.allSatisfy { $0 == 45 || (97...122).contains($0) }) else {
             answer(replyID,error:"Invalid smoke screenshot name");return
@@ -904,7 +1038,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             do {try data.write(to:target);self.answer(replyID,true)}
             catch {self.answer(replyID,error:error.localizedDescription)}
         }
-        if name == "gateway-binding", let view=gatewayWeb {
+        if ["gateway-binding","gateway-child"].contains(name), let view=gatewayWeb {
             view.takeSnapshot(with:nil) { image,_ in
                 save(image?.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:)))
             }
@@ -932,9 +1066,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 }
             }
         } else if name.hasPrefix("gateway"),let window=gatewayWindow,let content=window.contentView {
-            let original = window.frame
-            defer {window.setFrame(original,display:true)}
-            window.setContentSize(NSSize(width:1100,height:name=="gateway-analysis" ? 1040:670))
             content.layoutSubtreeIfNeeded()
             let bitmap=content.bitmapImageRepForCachingDisplay(in:content.bounds)
             if let bitmap {content.cacheDisplay(in:content.bounds,to:bitmap)}
@@ -977,6 +1108,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         },id||'main window');
         showScreen('login');
         await waitFor(()=>innerWidth===360,'login window width');
+        const homeLinks=[...document.querySelectorAll('#login-screen .resource-link')];
+        if(homeLinks.length!==3||homeLinks.some(a=>!a.href||a.getBoundingClientRect().height<24||a.getBoundingClientRect().right>innerWidth))throw Error('Login resource links missing or clipped');
         if(capture)await rpc('window.smoke.screenshot',{name:'login'});
         document.querySelector('#desktop-key-login').click();
         await waitPanel('desktop-key-dialog',1);
@@ -1007,8 +1140,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         await rpc('window.smoke.closeDialog');
         await waitPanel('',0);
 
+        document.querySelector('#desktop-card').click();
+        await waitPanel('app-message-dialog',1);
+        const windowsAppStoreLink=document.querySelector('#app-message-body a');
+        if(windowsAppStoreLink?.getAttribute('href')!=='https://apps.apple.com/cn/app/windows-app/id1295203466?mt=12'||
+           !windowsAppStoreLink.getClientRects().length)throw Error('Missing Windows App installation link');
+        if(capture)await rpc('window.smoke.screenshot',{name:'dialog-windows-app-install'});
+        await rpc('window.smoke.closeDialog');
+        await waitPanel('',0);
+
         // Guides and services already have dedicated windows. Exercise all remaining dialog layouts.
-        const all=[...document.querySelectorAll('dialog')].filter(d=>!['services-dialog','desktop-key-dialog','app-message-dialog'].includes(d.id));
+        const all=[...document.querySelectorAll('dialog')].filter(d=>!['services-dialog','desktop-key-dialog','app-message-dialog','desktop-credentials-dialog'].includes(d.id));
         for(const dialog of all){
           dialog.showModal();
           await waitPanel(dialog.id,1);
@@ -1019,23 +1161,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           await waitPanel('',0);
         }
         if(capture) {
-          showScreen('workspace');switchMode('maintenance');
+          setWorkspacePhase('connecting');showScreen('workspace');
+          await waitFor(()=>innerWidth===535 && innerHeight===66,'compact connection window');
+          if([...document.querySelector('#workspace-screen').children].filter(e=>e.getClientRects().length).map(e=>e.id).join()!=='connection-progress')throw Error('Connecting window shows workspace controls');
+          await rpc('window.smoke.screenshot',{name:'connecting'});
+          const settleWorkspace=async()=>{await new Promise(r=>requestAnimationFrame(r));await Promise.all(document.querySelector('#workspace-screen').getAnimations({subtree:true}).filter(a=>a.effect?.getTiming().iterations!==Infinity).map(a=>a.finished.catch(()=>{})));await new Promise(r=>requestAnimationFrame(r));};
+          setWorkspacePhase('ready');showScreen('workspace');switchMode('maintenance');
           document.querySelector('#server-ingress').textContent='192.0.2.42';
           document.querySelector('#server-address').textContent='198.51.100.27';
-          document.querySelector('#resource-cpu').textContent='2.6 %';
-          document.querySelector('#resource-memory').textContent='1.2 / 1.9 G';
-          document.querySelector('#resource-disk').textContent='18.3 / 29.4 G';
+          setResources({cpuPercent:2.6,memoryUsedBytes:1.2*1024**3,memoryTotalBytes:1.9*1024**3,diskUsedBytes:18.3*1024**3,diskTotalBytes:29.4*1024**3});
+          const resourcePercents=[...document.querySelectorAll('#server-resources meter')].map(m=>Math.round(m.value));
+          if(resourcePercents.join()!=='3,63,62')throw Error('Unexpected resource meter readings');
           document.querySelector('#update-login-password').hidden=false;
           document.querySelector('#disconnect-server').hidden=false;
+          document.querySelector('#switch-server').hidden=false;
           document.querySelector('#host-state').textContent='已连接';
           document.querySelector('#claude-gateway-status').textContent='Claude 已接入';
           document.querySelector('#claude-gateway-status').classList.remove('inactive');
-          await waitFor(()=>innerWidth===740,'home window width');
+          await waitFor(()=>innerWidth===820,'home window width');
+          const box=selector=>document.querySelector(selector).getBoundingClientRect();
+          const aligned=(a,b)=>Math.abs(box(a).top-box(b).top)<=1;
+          if(!aligned('.server-resources','.ip-intel')||!aligned('.connection-details-row','.environment-rating'))throw Error('Workspace dividers do not align');
+          if(!aligned('#mount-guard-status','#services-entry')||box('#public-gateway-runtime').height||box('.workspace-bottom').height>38)throw Error('Unexpected macOS workspace footer layout');
+          const sample={host:'192.0.2.42',username:'workspace',port:22};
+          let selected;
+          openServerPicker(sample,async()=>[sample,{...sample,host:'192.0.2.43'}],p=>{selected=p});
+          await waitPanel('server-switch-dialog',1);
+          await rpc('window.smoke.screenshot',{name:'server-switch'});
+          document.querySelector('#server-switch-list button:enabled').click();
+          await waitPanel('',0);
+          if(selected?.host!=='192.0.2.43')throw Error('Wrong saved server selected');
           if(getComputedStyle(document.querySelector('.window'),'::after').content!=='none')throw Error('Duplicate macOS border shown');
           if(getComputedStyle(document.querySelector('#public-gateway-footer')).display!=='none')throw Error('Extra gateway footer shown');
-          await rpc('window.smoke.screenshot',{name:'maintenance'});
+          await settleWorkspace();await rpc('window.smoke.screenshot',{name:'maintenance'});
+          document.querySelector('#desktop-credentials').click();
+          await waitPanel('desktop-credentials-dialog',1);
+          const credentialValues=[...document.querySelectorAll('#desktop-credentials-fields code')].map(e=>e.textContent);
+          if(credentialValues.join('|')!=='203.0.113.24|3389|demo-workspace|Demo-Password-Only')throw Error('Incorrect RDP credentials');
+          await rpc('window.smoke.screenshot',{name:'dialog-desktop-credentials-dialog'});
+          await rpc('window.smoke.closeDialog');
+          await waitPanel('',0);
+          await waitFor(()=>!document.querySelector('#desktop-credentials-fields').textContent,'desktop credentials cleared');
           switchMode('deployment');
-          await rpc('window.smoke.screenshot',{name:'deployment'});
+          await settleWorkspace();await rpc('window.smoke.screenshot',{name:'deployment'});
           switchMode('maintenance');
           const entry=document.querySelector('#claude-desktop-manage');
           entry.disabled=false;
@@ -1081,6 +1249,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         await waitPanel('claude-desktop-dialog',1);
         await rpc('window.gateway.open');
         await waitFor(async()=>{const state=await rpc('window.smoke.gateway');return state.ready&&state.visible;},'gateway window');
+        const openedGateway=await rpc('window.smoke.gateway');
+        const availableWidth=Math.min(1180,openedGateway.workWidth-24);
+        const availableHeight=Math.min(730,openedGateway.workHeight-36,availableWidth*.72);
+        if(Math.abs(openedGateway.width-availableWidth)>1||Math.abs(openedGateway.height-availableHeight)>1)throw Error('Unexpected gateway opening size '+openedGateway.width+' × '+openedGateway.height);
+        const checkMetrics=state=>{
+          const columns=state.metricColumns, step=columns[1]-columns[0];
+          if(columns.length!==5||columns[0]<24||columns[0]>50||Math.abs(step-(state.width-52)/5)>5||
+            columns.slice(1).some((x,i)=>Math.abs(x-columns[i]-step)>2))throw Error('Misaligned gateway metrics '+JSON.stringify(columns));
+        };
+        checkMetrics(openedGateway);
+        const narrowWidth=Math.min(openedGateway.width,805);
+        const narrowGateway=await rpc('window.smoke.gateway',{width:narrowWidth});
+        if(Math.abs(narrowGateway.width-narrowWidth)>1)throw Error('Unable to check narrow gateway');
+        checkMetrics(narrowGateway);
+        const restoredGateway=await rpc('window.smoke.gateway',{width:openedGateway.width});
+        if(Math.abs(restoredGateway.width-openedGateway.width)>1)throw Error('Gateway width was not restored');
+        checkMetrics(restoredGateway);
         await rpc('window.smoke.gateway',{createKey:true});
         await waitFor(async()=>{const state=await rpc('window.smoke.gateway');return state.keyEditor;},'gateway key editor');
         await rpc('window.smoke.gateway',{cancelKey:true});
@@ -1098,6 +1283,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         await rpc('window.smoke.gateway',{directory:true});
         await waitFor(()=>rpc('window.smoke.gateway',{bindingChoices:true}),'both gateway binding actions');
         if(capture)await rpc('window.smoke.screenshot',{name:'gateway-binding'});
+        const child=await rpc('window.smoke.gateway',{switchTarget:'child'});
+        if(!child.sameDocument||child.selected!=='b'.repeat(32))throw Error('Child gateway selection failed');
+        if(capture)await rpc('window.smoke.screenshot',{name:'gateway-child'});
+        const parent=await rpc('window.smoke.gateway',{switchTarget:'local'});
+        if(!parent.sameDocument||parent.selected!=='local')throw Error('Return to main gateway failed');
         if(!await rpc('window.smoke.gateway',{close:true}))throw Error('Gateway window did not close');
         await waitPanel('claude-desktop-dialog',1);
         await rpc('window.smoke.closeDialog');
@@ -1111,7 +1301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           await rpc('window.smoke.screenshot',{name:'status'});
           await rpc('window.smoke.screenshot',{name:'status-key'});
         }
-        return {success:true,nativeBridge:true,readOnlyStartup:true,unauthenticatedRejected:denied,nativeDialogWindows:all.length+2,nestedNativeDialogs:true,gatewayWindow:true,windowsAdapterDisabled:true,platform:window.__safeCodePlatform};
+        return {success:true,nativeBridge:true,readOnlyStartup:true,unauthenticatedRejected:denied,nativeDialogWindows:all.length+2,nestedNativeDialogs:true,gatewayWindow:true,childGateway:child,parentGateway:parent,gatewayWidth:openedGateway.width,gatewayHeight:openedGateway.height,windowsAdapterDisabled:true,platform:window.__safeCodePlatform};
         """
         web.callAsyncJavaScript(script,arguments:["capture":captureSmokeScreenshots],in:nil,in:.page){[weak self] result in
             guard let self=self,let output=self.smokeOutput else{return}

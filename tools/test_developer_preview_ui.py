@@ -42,7 +42,7 @@ with sync_playwright() as p:
     page.wait_for_selector('#developer-preview')
     assert page.locator('#workspace-screen').is_visible()
     assert not page.locator('[id*="guide-"]').count()
-    assert page.locator('[data-resource=qq]').get_attribute('href')=='https://qm.qq.com/q/Bzd5aqxW36'
+    assert page.locator('#workspace-screen [data-resource=qq]').get_attribute('href')=='https://qm.qq.com/q/Bzd5aqxW36'
     assert '国内直连' not in page.content()
     page.locator('#maintenance-mode').click();assert page.locator('#maintenance-panel').is_visible()
     page.locator('#terminal-card').click();page.wait_for_selector('#app-message-dialog[open]')

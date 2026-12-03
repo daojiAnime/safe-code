@@ -27,7 +27,8 @@ with sync_playwright() as pw:
         window.launches=0;let pending=null, authorized=new Set(['first']);
         window.chrome={webview:{postMessage({op,args,id}){
           let result=null,error=null;
-          const status=()=>({configured:true,running:true,deviceAlias:'本机设备',startedAt:Date.now()-720000});
+          const status=()=>({configured:true,running:true,deviceAlias:'本机设备',startedAt:Date.now()-720000,
+                             missingWebAccount:current==='first'?true:undefined});
           switch(op){
             case 'services.preferences':case 'services.confirm':result={};break;
             case 'window.fitDialog':
@@ -35,7 +36,7 @@ with sync_playwright() as pw:
               break;
             case 'desktopKey.mode':result=true;break;
             case 'notice.state':result={accepted:true};break;
-            case 'desktopKey.status':result=status();break;
+            case 'desktopKey.status':case 'desktopKey.refreshModels':result=status();break;
             case 'desktopKey.balance':result={usedNanos:1200000000,remainingNanos:98800000000,models:[]};break;
             case 'desktopKey.list':result=keys.map(k=>({...k,running:k.id===current,current:k.id===current}));break;
             case 'desktopKey.save':keys.push({id:'second',name:args.name});result=true;break;
@@ -67,9 +68,19 @@ with sync_playwright() as pw:
     page.goto("https://safe-code.local/web/index.html")
     picker = page.locator("#api-switch-key")
     expect(picker).to_be_visible()
+    warning = page.locator("#api-web-account-warning")
+    expect(warning).to_be_visible()
+    expect(warning).to_contain_text("补录 CloudCLI 网页授权")
     if args.screenshots:
         args.screenshots.mkdir(parents=True, exist_ok=True)
         page.screenshot(path=str(args.screenshots / "api-access.png"))
+    page.locator("#api-manage-key").click()
+    progress = page.locator("#desktop-key-progress")
+    expect(progress).to_contain_text("补录 CloudCLI 网页授权")
+    page.locator("#desktop-key-refresh").click()
+    expect(progress).to_contain_text("模型列表已更新")
+    expect(progress).to_contain_text("补录 CloudCLI 网页授权")
+    page.locator("#desktop-key-close").click()
     picker.click()
     page.locator("#key-add").click()
     page.locator("#key-label").fill("VPS 环境")
@@ -106,12 +117,16 @@ with sync_playwright() as pw:
     page.locator("#host-risk").check()
     page.locator("#host-enable").click()
     expect(page.locator("#key-list-dialog")).not_to_be_visible()
+    expect(warning).to_be_hidden()
     picker.click()
     expect(rows.nth(1)).to_contain_text("正在使用")
     page.get_by_role("button", name="切换到 本地测试").click()
     page.wait_for_function("launches===2")
+    expect(warning).to_be_visible()
     # AppKit moves this WebView into a smaller window, then fits that window to the body.
     page.goto("https://safe-code.local/web/index.html?mac-panel")
+    expect(warning).to_be_visible()
+    expect(warning).to_contain_text("补录 CloudCLI 网页授权")
     picker.click()
     expect(rows).to_have_count(2)
     page.set_viewport_size({"width": 440, "height": 200})

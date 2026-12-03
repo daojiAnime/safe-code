@@ -402,22 +402,140 @@ internal sealed class ClientServices : IDisposable
     }
     public async Task<DownloadedInstaller> DownloadUpdateAsync(Action<long,long> progress,CancellationToken ct)
     {
-        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);deadline.CancelAfter(TimeSpan.FromMinutes(20));var downloadToken=deadline.Token;
-        var item=release??throw new InvalidOperationException("请先检查新版本；没有可验证的安装包时可打开 GitHub 下载页。");
-        string folder=Path.Combine(directory,"Updates",Guid.NewGuid().ToString("N"));Directory.CreateDirectory(folder);
-        string file=Path.Combine(folder,"SafeCode-"+item.Version+"-"+updateAssetSuffix);
-        using var download=downloadTransport==null?new HttpClient(new HttpClientHandler{AllowAutoRedirect=false}):new HttpClient(downloadTransport,false);download.Timeout=TimeSpan.FromMinutes(20);download.DefaultRequestHeaders.UserAgent.ParseAdd("SafeCode/"+currentVersion);
-        Uri uri=new(item.Url);
-        try{
-            HttpResponseMessage? response=null;
-            for(int i=0;i<6;i++){
-                if(uri.Scheme!="https"||uri.UserInfo!=""||!(uri.Host=="github.com"||uri.Host=="release-assets.githubusercontent.com"||uri.Host=="objects.githubusercontent.com"))throw new IOException("安装包跳转到了未允许的下载地址。");
-                response=await download.GetAsync(uri,HttpCompletionOption.ResponseHeadersRead,downloadToken);
-                if((int)response.StatusCode is >=300 and <400){var location=response.Headers.Location;response.Dispose();response=null;if(location==null)throw new IOException("下载跳转无效。");uri=new Uri(uri,location);continue;}break;
+        var item = release ?? throw new InvalidOperationException("请先检查新版本；没有可验证的安装包时可打开 GitHub 下载页。");
+        string folder = Path.Combine(directory, "Updates", item.Digest.ToLowerInvariant());
+        Directory.CreateDirectory(folder);
+        string file = Path.Combine(folder, "SafeCode-" + item.Version + "-" + updateAssetSuffix);
+        string partial = file + ".part";
+        string lockFile = Path.Combine(folder, "download.lock");
+        foreach (var path in new[] {folder, lockFile, file, partial})
+            if (new FileInfo(path).LinkTarget != null) throw new IOException("更新缓存路径指向其他位置，请检查缓存目录。");
+        using var lease = await AcquireDownloadAsync(lockFile, ct);
+        if (File.Exists(file))
+        {
+            if (await MatchesAssetAsync(file, item, ct))
+            {
+                progress(item.Size, item.Size);
+                return new(file, item.Digest);
             }
-            using(response){if(response==null)throw new IOException("下载跳转次数过多。");response.EnsureSuccessStatusCode();await using var source=await response.Content.ReadAsStreamAsync(downloadToken);await using var target=new FileStream(file,FileMode.CreateNew,FileAccess.Write,FileShare.None,81920,true);using var hash=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);byte[] buffer=new byte[81920];long total=0;long lastProgress=Environment.TickCount64;int count;while((count=await source.ReadAsync(buffer,downloadToken))>0){total+=count;if(total>item.Size)throw new IOException("下载文件大于发布记录。");hash.AppendData(buffer,0,count);await target.WriteAsync(buffer.AsMemory(0,count),downloadToken);if(Environment.TickCount64-lastProgress>=200||total==item.Size){progress(total,item.Size);lastProgress=Environment.TickCount64;}}if(total!=item.Size||!Convert.ToHexString(hash.GetHashAndReset()).Equals(item.Digest,StringComparison.OrdinalIgnoreCase))throw new IOException("安装包校验失败，已拒绝运行。");}
-            return new(file,item.Digest);
-        }catch{File.Delete(file);throw;}
+            File.Delete(file);
+        }
+        long offset = File.Exists(partial) ? new FileInfo(partial).Length : 0;
+        if (offset >= item.Size)
+        {
+            if (offset == item.Size && await MatchesAssetAsync(partial, item, ct))
+            {
+                File.Move(partial, file);
+                progress(item.Size, item.Size);
+                return new(file, item.Digest);
+            }
+            File.Delete(partial);
+            offset = 0;
+        }
+        using var download = downloadTransport == null
+            ? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) : new HttpClient(downloadTransport, false);
+        download.Timeout = Timeout.InfiniteTimeSpan;
+        download.DefaultRequestHeaders.UserAgent.ParseAdd("SafeCode/" + currentVersion);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var idleTimeout = TimeSpan.FromMinutes(20);
+        deadline.CancelAfter(idleTimeout);
+        using var first = await OpenAssetAsync(download, item.Url, offset, deadline.Token);
+        bool restart = offset > 0 && first.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable;
+        if (restart)
+        {
+            first.Dispose();
+            offset = 0;
+        }
+        using var retry = restart ? await OpenAssetAsync(download, item.Url, 0, deadline.Token) : null;
+        var response = retry ?? first;
+        response.EnsureSuccessStatusCode();
+        deadline.CancelAfter(idleTimeout);
+        if (response.StatusCode == HttpStatusCode.PartialContent)
+        {
+            var range = response.Content.Headers.ContentRange;
+            if (range?.Unit != "bytes" || range.From != offset || range.To != item.Size - 1 || range.Length != item.Size)
+            {
+                File.Delete(partial);
+                throw new IOException("下载来源返回的文件范围与发布记录不符，请重试。");
+            }
+        }
+        else if (response.StatusCode == HttpStatusCode.OK) offset = 0;
+        else throw new IOException("下载来源未返回有效的安装包内容。");
+
+        long total = offset;
+        using (var source = await response.Content.ReadAsStreamAsync(deadline.Token))
+        {
+            await using var target = new FileStream(partial, offset == 0 ? FileMode.Create : FileMode.Append,
+                FileAccess.Write, FileShare.None, 81920, true);
+            byte[] buffer = new byte[81920];
+            long lastProgress = Environment.TickCount64;
+            progress(total, item.Size);
+            int count;
+            while ((count = await source.ReadAsync(buffer, deadline.Token)) > 0)
+            {
+                if (count > item.Size - total)
+                {
+                    target.SetLength(0);
+                    throw new IOException("下载文件大于发布记录。");
+                }
+                await target.WriteAsync(buffer.AsMemory(0, count), deadline.Token);
+                total += count;
+                if (Environment.TickCount64 - lastProgress >= 200 || total == item.Size)
+                {
+                    deadline.CancelAfter(idleTimeout);
+                    progress(total, item.Size);
+                    lastProgress = Environment.TickCount64;
+                }
+            }
+        }
+        if (total != item.Size) throw new IOException("安装包下载中断，重试时将从已下载的位置继续。");
+        if (!await MatchesAssetAsync(partial, item, ct))
+        {
+            File.Delete(partial);
+            throw new IOException("安装包校验失败，已拒绝运行。");
+        }
+        File.Move(partial, file);
+        return new(file, item.Digest);
+    }
+
+    private static async Task<FileStream> AcquireDownloadAsync(string path, CancellationToken ct)
+    {
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None); }
+            catch (IOException error) when ((error.HResult & 0xffff) is 11 or 32 or 33 or 35)
+            {
+                await Task.Delay(250, ct);
+            }
+        }
+    }
+
+    private static async Task<bool> MatchesAssetAsync(string path, ReleaseAsset item, CancellationToken ct)
+    {
+        await using var stream = File.OpenRead(path);
+        if (stream.Length != item.Size) return false;
+        return Convert.ToHexString(await SHA256.HashDataAsync(stream, ct)).Equals(item.Digest, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static async Task<HttpResponseMessage> OpenAssetAsync(HttpClient download, string url, long offset, CancellationToken ct)
+    {
+        Uri uri = new(url);
+        for (int i = 0; i < 6; i++)
+        {
+            if (uri.Scheme != "https" || uri.UserInfo != "" || uri.Host is not
+                ("github.com" or "release-assets.githubusercontent.com" or "objects.githubusercontent.com"))
+                throw new IOException("安装包跳转到了未允许的下载地址。");
+            using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+            if (offset > 0) request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(offset, null);
+            var response = await download.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            if ((int)response.StatusCode is < 300 or >= 400) return response;
+            var location = response.Headers.Location;
+            response.Dispose();
+            if (location == null) throw new IOException("下载跳转无效。");
+            uri = new Uri(uri, location);
+        }
+        throw new IOException("下载跳转次数过多。");
     }
     public static async Task VerifyInstallerAsync(DownloadedInstaller installer,CancellationToken ct)
     {

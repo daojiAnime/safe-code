@@ -4,6 +4,109 @@ from pathlib import Path
 from unittest.mock import patch,Mock
 spec=importlib.util.spec_from_file_location('agent',Path(__file__).resolve().parents[1]/'src/SafeCode.Core/Remote/agent.py');a=importlib.util.module_from_spec(spec);spec.loader.exec_module(a)
 class Installation(unittest.TestCase):
+    def test_only_a_healthy_private_xrdp_listener_can_survive_reconfiguration(self):
+        private='LISTEN 0 2 127.0.0.1:3389 0.0.0.0:* users:(("xrdp",pid=118,fd=7))'
+        public=private.replace('127.0.0.1:3389','0.0.0.0:3389')
+        with patch.object(a,'active',return_value=True), patch.object(a,'run') as query, \
+             patch.object(a,'desktop_tls_fingerprint',return_value='A'*64) as tls:
+            for listing in ('',public,private+'\n'+public,private.replace('"xrdp"','"other"')):
+                query.return_value.stdout=listing
+                self.assertFalse(a.healthy_private_desktop_listener())
+            tls.assert_not_called()
+            query.return_value.stdout=private
+            self.assertTrue(a.healthy_private_desktop_listener())
+            tls.assert_called_once_with('127.0.0.1')
+            tls.side_effect=ConnectionRefusedError()
+            self.assertFalse(a.healthy_private_desktop_listener())
+
+    def test_public_desktop_config_preserves_loopback_and_is_idempotent(self):
+        initial = ('[Globals]\nport=tcp://127.0.0.1:3389\nsecurity_layer=negotiate\n'
+                   '[Xorg]\nport=-1\n')
+        public, previous = a.public_desktop_config(initial, '8.8.8.8')
+        self.assertIsNone(previous)
+        self.assertIn('port=tcp://127.0.0.1:3389 tcp://8.8.8.8:3389', public)
+        self.assertIn('security_layer=tls', public)
+        self.assertTrue(public.endswith('[Xorg]\nport=-1\n'))
+        self.assertEqual(a.public_desktop_config(public, '8.8.8.8'), (public, '8.8.8.8'))
+        moved, previous = a.public_desktop_config(public, '9.9.9.9')
+        self.assertEqual(previous, '8.8.8.8')
+        self.assertNotIn('8.8.8.8', moved)
+
+    def test_public_desktop_config_keeps_admin_listener_untouched(self):
+        custom = '[Globals]\nport=tcp://10.1.2.3:3389\nsecurity_layer=tls\n'
+        with self.assertRaisesRegex(RuntimeError, '自定义监听配置'):
+            a.public_desktop_config(custom, '8.8.8.8')
+
+    def test_manual_public_desktop_is_recognized_and_reused_without_writes(self):
+        for listen in ('tcp://0.0.0.0:3389', '3389', 'tcp://192.0.2.24:3389'):
+            with self.subTest(listen=listen), tempfile.TemporaryDirectory() as folder:
+                root=Path(folder)
+                config=root/'xrdp.ini'
+                initial=f'[Globals]\n;port=tcp://127.0.0.1:3389\nport = {listen}\nsecurity_layer=negotiate\n[Xorg]\nport=-1\n'
+                config.write_text(initial)
+                self.assertTrue(a.xrdp_desktop_addresses(a.xrdp_port_settings(initial)))
+                request=root/'request.json'
+                request.write_text(json.dumps({'op':'desktop_public'}))
+                with patch.object(a,'XRDP_CONFIG',config), patch.object(a,'active',return_value=True), \
+                     patch.object(a,'public_desktop_address',return_value=('203.0.113.24','192.0.2.24')), \
+                     patch.object(a,'desktop_tls_fingerprint',return_value='A'*64) as handshake, \
+                     patch.object(a,'read_config',return_value={'username':'workspace'}), \
+                     patch.object(a,'write') as write, patch.object(a,'secure_root_directory') as secure, \
+                     patch.object(a,'setup_public_desktop') as setup, patch.object(a,'result') as result, \
+                     patch.object(a,'require_debian_13'), patch.object(a.os,'geteuid',return_value=0), \
+                     patch('sys.argv',['agent.py',str(request)]):
+                    a.main()
+                result.assert_called_once_with({'ip':'203.0.113.24','port':3389,'username':'workspace',
+                                                'certificateFingerprint':'A'*64})
+                handshake.assert_called_once_with('192.0.2.24')
+                write.assert_not_called()
+                secure.assert_not_called()
+                setup.assert_not_called()
+                self.assertEqual(config.read_text(),initial)
+
+    def test_credentials_are_available_without_probing_or_configuring_xrdp(self):
+        with tempfile.TemporaryDirectory() as folder:
+            request=Path(folder)/'request.json'
+            request.write_text(json.dumps({'op':'desktop_credentials'}))
+            with patch.object(a,'public_desktop_address',return_value=('203.0.113.24','192.0.2.24')), \
+                 patch.object(a,'read_config',return_value={'username':'workspace','password':'fixture-only'}), \
+                 patch.object(a,'prepare_public_desktop') as prepare, patch.object(a,'desktop_tls_fingerprint') as probe, \
+                 patch.object(a,'result') as result, patch.object(a,'require_debian_13'), \
+                 patch.object(a.os,'geteuid',return_value=0), patch('sys.argv',['agent.py',str(request)]):
+                a.main()
+            result.assert_called_once_with({'ip':'203.0.113.24','port':3389,'username':'workspace','password':'fixture-only'})
+            prepare.assert_not_called()
+            probe.assert_not_called()
+
+    def test_wildcard_listener_falls_back_if_only_the_loopback_probe_is_reachable(self):
+        refusal=ConnectionRefusedError(111,'Connection refused')
+        with patch.object(a,'desktop_tls_fingerprint',side_effect=[refusal,'A'*64]) as probe:
+            self.assertEqual(a.public_desktop_fingerprint('192.0.2.24',loopback_fallback=True),'A'*64)
+        self.assertEqual([call.args[0] for call in probe.call_args_list],['192.0.2.24','127.0.0.1'])
+
+    def test_unreachable_xrdp_returns_a_desktop_listener_error(self):
+        with patch.object(a,'desktop_tls_fingerprint',side_effect=ConnectionRefusedError(111,'Connection refused')):
+            with self.assertRaises(a.OperationError) as failure:
+                a.public_desktop_fingerprint('192.0.2.24',loopback_fallback=True)
+        self.assertEqual(failure.exception.code,'rdp_listener_unreachable')
+
+    def test_managed_rdp_listener_can_become_ready_after_restart(self):
+        refusal=ConnectionRefusedError(111,'Connection refused')
+        with patch.object(a,'desktop_tls_fingerprint',side_effect=[refusal,'A'*64]) as probe, \
+             patch.object(a.time,'sleep') as wait:
+            self.assertEqual(a.public_desktop_fingerprint('192.0.2.24',restarting=True),'A'*64)
+        self.assertEqual([call.args[0] for call in probe.call_args_list],['192.0.2.24','192.0.2.24'])
+        wait.assert_called_once_with(.5)
+
+    def test_desktop_status_uses_the_active_global_ipv4_port(self):
+        for text in ('[Globals]\n;port=tcp://127.0.0.1:3389\nport=3390\n',
+                     '[Xorg]\nport=tcp://0.0.0.0:3389\n',
+                     '[Globals]\nport=tcp://0.0.0.0:3389\nport=3390\n'):
+            self.assertFalse(a.xrdp_desktop_addresses(a.xrdp_port_settings(text)))
+        self.assertEqual(a.xrdp_desktop_addresses(a.xrdp_port_settings(
+            '[Globals]\nport=tcp://127.0.0.1:3389,tcp://192.0.2.24:3389\n')),
+            {'127.0.0.1','192.0.2.24'})
+
     def test_hostname_failure_never_changes_existing_password(self):
         previous={'username':'workspace','password':'old-fixture','hostname':'old-host'}
         calls=[]

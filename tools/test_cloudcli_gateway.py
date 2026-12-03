@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -30,6 +31,7 @@ PUBLIC = ROOT / 'tools/desktop-api'
 sys.path[:0] = [str(REMOTE), str(PUBLIC)]
 import desktop_gateway as gateway
 import configure_cloudcli as setup_cloudcli
+import prompt_review as review_module
 
 public_spec = importlib.util.spec_from_file_location('public_gateway_fixture', PUBLIC / 'server.py')
 public_gateway = importlib.util.module_from_spec(public_spec)
@@ -90,6 +92,9 @@ class CloudAgentFixture(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def do_GET(self):
+        if (self.path.startswith('/api/projects') and getattr(self.server, 'reject_web_token', None)
+                and self.headers.get('Authorization') == 'Bearer '+self.server.reject_web_token):
+            return self.send_json({'error':'Invalid or expired token'},401)
         if self.path.startswith('/api/projects/') and '/sessions?' in self.path:
             self.send_json({'sessions': self.server.history_index_rows, 'sessionMeta': {'hasMore': False}})
             return
@@ -140,7 +145,7 @@ class CloudAgentFixture(BaseHTTPRequestHandler):
             return
         data = json.loads(raw)
         if self.path == '/api/agent' and not data:
-            allowed = self.headers.get('x-api-key') == API_KEY
+            allowed = self.headers.get('x-api-key') == getattr(server,'valid_agent_key',API_KEY)
             self.send_json({'error': 'Either githubUrl or projectPath is required' if allowed else 'Invalid API key'},
                            400 if allowed else 401)
             return
@@ -225,6 +230,23 @@ class ChatSocketFixture:
 
 
 class CloudCLIStreamTests(unittest.TestCase):
+    def test_answer_translation_collects_native_text_without_changing_permission_notices(self):
+        from unittest.mock import Mock
+
+        translator = Mock(return_value='已准备继续。')
+        stream = Mock()
+        progress = gateway.CloudCliProgress(stream, None, translate_answer=translator)
+        progress.feed({'kind': 'stream_delta', 'content': 'Ready '})
+        progress.feed({'kind': 'stream_delta', 'content': 'to continue.'})
+        stream.text.assert_not_called()
+        progress.feed({'kind': 'text', 'role': 'assistant', 'content': 'Ready to continue.'})
+        progress.show_tool_approval(Mock(tool_name='Bash', original={'command': 'printf hello'}))
+        content, = progress.finish()
+        translator.assert_called_once_with('Ready to continue.')
+        self.assertEqual(content['text'].count('已准备继续。'), 1)
+        self.assertIn('CloudCLI 等待授权 `Bash`', content['text'])
+        self.assertIn('printf hello', content['text'])
+
     def test_open_sse_sends_idle_ping_without_starting_or_finishing_a_message(self):
         from unittest.mock import Mock
         handler = Mock()
@@ -327,6 +349,36 @@ class CloudCLIStreamTests(unittest.TestCase):
             with self.assertRaisesRegex(gateway.CloudCliError, 'prompt review timed out'):
                 next(gateway.cloudcli_events(review, gateway.CloudCliProgress(None, None)))
 
+    def test_websocket_waits_for_confirmed_native_queue_before_first_provider_event(self):
+        from websocket import WebSocketTimeoutException
+        clock = 0
+        frames = [
+            {'kind': 'text', 'role': 'assistant', 'content': 'Sonnet reply', 'sessionId': CLOUD_SESSION},
+            {'kind': 'complete', 'exitCode': 0, 'sessionId': CLOUD_SESSION},
+        ]
+
+        class QueuedSocket(ChatSocketFixture):
+            def settimeout(self, timeout):
+                self.timeout = timeout
+
+            def recv_data(self, *, control_frame):
+                nonlocal clock
+                if self.timeout is not None:
+                    clock += self.timeout
+                    raise WebSocketTimeoutException()
+                clock = 20 * 60
+                return super().recv_data(control_frame=control_frame)
+
+        socket = QueuedSocket(None, frames)
+        source = gateway.CloudCliSocketEvents(socket, CLOUD_SESSION)
+        source.startup_active = lambda: clock >= 20
+        with patch.object(gateway.time, 'monotonic', side_effect=lambda: clock):
+            with self.assertRaises(StopIteration) as completed:
+                next(gateway.cloudcli_events(source, gateway.CloudCliProgress(None, None)))
+        self.assertEqual(completed.exception.value[0], CLOUD_SESSION)
+        self.assertEqual(completed.exception.value[1][0]['text'], 'Sonnet reply')
+        self.assertEqual(clock, 1200)
+
     def test_websocket_keeps_original_stream_open_for_background_completion(self):
         from websocket import WebSocketTimeoutException
 
@@ -363,6 +415,45 @@ class CloudCLIStreamTests(unittest.TestCase):
         self.assertLess(text.index('Recovered after the web socket changed.'),text.index('后台任务已结束'))
         self.assertEqual(progress.tasks,{'a':'completed'})
         self.assertIsNone(progress.followup_cutoff)
+
+    def test_background_completion_gap_keeps_the_automatic_followup_in_the_same_stream(self):
+        from websocket import WebSocketTimeoutException
+
+        class Socket(ChatSocketFixture):
+            def recv_data(self, *, control_frame):
+                opcode, data = super().recv_data(control_frame=control_frame)
+                if not data:
+                    raise WebSocketTimeoutException()
+                return opcode, data
+
+        events = [
+            {'kind': 'task_status', 'taskId': 'first', 'event': 'started'},
+            {'kind': 'text', 'role': 'assistant', 'content': 'I will report back.'},
+            {'kind': 'task_status', 'taskId': 'first', 'event': 'notification', 'status': 'completed'},
+            {'kind': 'complete', 'exitCode': 0},
+            {'kind': 'text', 'role': 'user', 'content': '<task-notification>First task ended</task-notification>'},
+            {'kind': 'task_status', 'taskId': 'second', 'event': 'started', 'description': 'Wait for sampling'},
+            {'kind': 'task_status', 'taskId': 'second', 'event': 'updated', 'description': 'Still waiting'},
+            {'kind': 'text', 'role': 'assistant', 'content': 'Sampling is underway.'},
+            {'kind': 'task_status', 'taskId': 'second', 'event': 'notification', 'status': 'completed'},
+            {'kind': 'task_status', 'taskId': 'second', 'event': 'progress'},
+            {'kind': 'text', 'role': 'assistant', 'content': 'Sampling finished.'},
+        ]
+        frames = [{**event, 'sessionId': CLOUD_SESSION} for event in events]
+        for snapshot in (False, None):
+            with self.subTest(snapshot=snapshot):
+                progress = gateway.CloudCliProgress(None, None, model=MODEL)
+                states = iter([snapshot, False, False])
+                source = gateway.CloudCliSocketEvents(Socket(None, frames), CLOUD_SESSION,
+                                                       background_state=lambda: next(states), progress=progress)
+                with patch.object(source, 'BACKGROUND_QUIET_SECONDS', 0), self.assertRaises(StopIteration) as result:
+                    next(gateway.cloudcli_events(source, progress))
+                text = ''.join(part.get('text', '') for part in result.exception.value[1])
+                self.assertLess(text.index('I will report back.'), text.index('Wait for sampling'))
+                self.assertLess(text.index('Wait for sampling'), text.index('Sampling is underway.'))
+                self.assertLess(text.rindex('后台任务已完成'), text.index('Sampling finished.'))
+                self.assertEqual(progress.tasks, {'first': 'completed', 'second': 'completed'})
+                self.assertNotIn('后台任务仍在运行', text)
 
     def test_paused_question_is_only_cleaned_up_after_native_close(self):
         from unittest.mock import Mock
@@ -496,13 +587,13 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 
-    def request(self, payload=None, *, path='/v1/messages', token=DESKTOP_TOKEN, session=None, diagnostic=None, beta=None):
+    def request(self, payload=None, *, path='/v1/messages', token=DESKTOP_TOKEN, session=None, diagnostic=None, beta=None, timeout=3):
         headers = {'Authorization': f'Bearer {token}', 'x-claude-code-session-id': session or self.session}
         if beta:
             headers['anthropic-beta'] = beta
         if diagnostic is not None:
             headers['X-SafeCode-Diagnostics'] = '1'
-        with closing(http.client.HTTPConnection(*self.desktop.server_address, timeout=3)) as conn:
+        with closing(http.client.HTTPConnection(*self.desktop.server_address, timeout=timeout)) as conn:
             if payload is None:
                 conn.request('GET', path, headers=headers)
             else:
@@ -630,8 +721,9 @@ class CloudCLIGatewayTests(unittest.TestCase):
                 prefix = ''.join(event['delta'].get('text', '') for event in decoded if event['type'] == 'content_block_delta')
                 self.assertIn('正在执行工具操作', prefix)
                 self.assertIn('正在运行 `Bash`', prefix)
-                self.assertLess(prefix.index('命令: fixture command'), prefix.index('`Bash` 已返回'))
-                self.assertLess(prefix.index('fixture command output'), prefix.index('Fixture '))
+                self.assertLess(prefix.index('`Bash` 已返回'), prefix.index('Fixture '))
+                self.assertNotIn('fixture command', prefix)
+                self.assertNotIn('bash_code_execution', json.dumps(decoded))
                 self.assertNotIn('Reasoning excerpt from the fixture', prefix)
                 self.assertEqual([(event['index'], event['content_block']['type']) for event in decoded
                                   if event['type'] == 'content_block_start'], [(0, 'text'), (1, 'thinking'), (2, 'text')])
@@ -681,7 +773,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertTrue(all(len(raw)<=20002 for _,_,raw in attachments))
         self.assertEqual(text,gateway.recovery_transcript(history))
         self.assertNotIn('never copy me',text)
-        self.assertIn('完整文字记录',note)
+        self.assertIn('full transcript',note)
         self.assertLess(len(inline),len(text))
         self.assertEqual(gateway.recovery_context(history,None,False),(text,''))
 
@@ -823,14 +915,19 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertNoNativeFallback()
 
     def test_bound_project_creates_separate_sessions_in_the_original_project(self):
+        self.check_bound_project('macos', '/Users/example/Work', '/Users/example/Work')
+
+    def test_windows_bound_project_uses_drive_path_case_and_separators(self):
+        self.check_bound_project('windows', r'D:\创作中心\My Work', 'd:/创作中心/MY WORK/')
+
+    def check_bound_project(self, platform, registered_directory, reported_directory):
         self.enable_cloudcli_web_fixture()
         backend = self.manager.cloudcli
-        backend.device = {'id': CLIENT_ID, 'platform': 'macos', 'hostname': 'Example Mac',
-                          'alias': 'desk-mac', 'command': 'ssh desk-mac'}
-        directory = '/Users/example/Work'
+        backend.device = {'id': CLIENT_ID, 'platform': platform, 'hostname': 'Example',
+                          'alias': 'desk-fixture', 'command': 'ssh desk-fixture'}
         project_id = str(uuid.uuid4())
         self.cloud.projects = [{'projectId': project_id, 'displayName': 'Original', 'fullPath': str(self.project)}]
-        bindings = [{'project_id': project_id, 'directory': directory, 'path': str(self.project)}]
+        bindings = [{'project_id': project_id, 'directory': registered_directory, 'path': str(self.project)}]
         backend.project_bindings = lambda: bindings
         identifiers = [str(uuid.uuid4()), str(uuid.uuid4())]
         self.cloud.project_session_ids = iter(identifiers)
@@ -849,7 +946,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
 
         with patch.object(gateway, 'cloudcli_websocket', return_value=(open_socket, OSError)):
             session = str(uuid.uuid4())
-            payload = conversation('First native chat', system=desktop_environment(directory))
+            payload = conversation('First native chat', system=desktop_environment(reported_directory))
             status, reply = self.request(payload, session=session)
             self.assertEqual(status, 200, reply)
             automatic = {**payload, 'safeguards': [
@@ -858,8 +955,10 @@ class CloudCLIGatewayTests(unittest.TestCase):
             self.assertEqual(self.request(automatic, session=str(uuid.uuid4()))[0], 200)
             self.assertEqual([item['projectPath'] for item in self.cloud.created_sessions], [str(self.project)] * 2)
             self.assertEqual([item['sessionId'] for item in commands], identifiers)
-            self.assertEqual([c['options']['permissionMode'] for c in commands], ['default', 'auto'])
-            self.assertNotIn('ssh desk-mac', commands[0]['content'])
+            self.assertEqual([c['options']['permissionMode'] for c in commands], ['auto', 'auto'])
+            self.assertIn(f'The CloudCLI working directory for this project is `{self.project}` on the VPS.',
+                          commands[0]['content'])
+            self.assertNotIn('ssh desk-fixture', commands[0]['content'])
             self.assertEqual(self.cloud.registered_projects, [])
             self.assertEqual(self.cloud.requests, [])
             follow_up = conversation('unused', messages=[
@@ -930,6 +1029,101 @@ class CloudCLIGatewayTests(unittest.TestCase):
                          [*identifiers[:3], identifiers[0], identifiers[3]])
         self.assertIn('ssh desk-mac-new', commands[3]['content'])
 
+    def test_portable_history_reuses_project_and_session_across_gateway_and_key_switches(self):
+        self.enable_cloudcli_web_fixture()
+        self.cloud.register_projects = True
+        directory = '/Users/example/Creative'
+        scope = str(uuid.uuid4())
+        commands = []
+        local_projects = []
+        foreign_projects = []
+        first_session, foreign_session, new_session = [str(uuid.uuid4()) for _ in range(3)]
+        self.cloud.project_session_ids = iter((first_session, foreign_session, new_session))
+
+        def open_socket(*args, **kwargs):
+            def send(command):
+                commands.append(command)
+                socket.events = iter([
+                    {'kind': 'text', 'role': 'assistant', 'content': f'Answer {len(commands)}.',
+                     'sessionId': command['sessionId']},
+                    {'kind': 'complete', 'exitCode': 0, 'sessionId': command['sessionId']},
+                ])
+            socket = ChatSocketFixture(send)
+            return socket
+
+        def activate(backend, key, sources):
+            backend.device = {'id': CLIENT_ID, 'platform': 'macos', 'alias': 'example', 'hostname': 'Example',
+                              'command': 'ssh example', 'workspace_machine': 'a' * 64}
+            backend.desktop_key = key
+            backend.portable_sources = lambda: sources
+
+        history = []
+
+        def turn(text, session=scope):
+            payload = conversation(text, messages=[*history, {'role': 'user', 'content': text}],
+                                   system=desktop_environment(directory), _safeCodePortableHistory=True)
+            reply = self.manager.run(payload, session_header=session)
+            history[:] = [*payload['messages'], {'role': 'assistant', 'content': reply['content']}]
+
+        local_manager = self.manager
+        local_backend = self.manager.cloudcli
+        self.manager.restore_desktop_history = True
+        activate(local_backend, 'b' * 64, [])
+        self.cloud.projects = local_projects
+        with patch.object(gateway, 'cloudcli_websocket', return_value=(open_socket, OSError)):
+            turn('Original question.')
+            local_path = self.cloud.created_sessions[0]['projectPath']
+
+            foreign_home = self.home/'foreign'
+            foreign_home.mkdir()
+            self.working_state = self.home/'foreign-state'
+            self.working_state.mkdir()
+            self.start_gateway()
+            self.manager.restore_desktop_history = True
+            activate(self.manager.cloudcli, 'd' * 64, [])
+            self.cloud.projects = foreign_projects
+            self.assertEqual(len(self.cloud.registered_projects), 1)
+            with patch.object(gateway.Path, 'home', return_value=foreign_home):
+                turn('Question on the second gateway.')
+            self.assertIn('Original question.', commands[-1]['content'])
+            self.assertIn('Answer 1.', commands[-1]['content'])
+            self.assertEqual(Path(self.cloud.created_sessions[1]['projectPath']).name, 'Creative')
+
+            self.manager = local_manager
+            self.cloud.projects = local_projects
+            self.cloud.existing_session = {'sessionId': first_session}
+            turn('Return to the first gateway.')
+            self.assertEqual(commands[-1]['sessionId'], first_session)
+            self.assertIn('Question on the second gateway.', commands[-1]['content'])
+            self.assertNotIn('Original question.', commands[-1]['content'])
+
+            self.working_state = self.home/'rotated-key-state'
+            self.working_state.mkdir()
+            self.start_gateway()
+            self.manager.restore_desktop_history = True
+            activate(self.manager.cloudcli, 'c' * 64, [('b' * 64, local_backend.path)])
+            turn('Continue after rotating the Key.')
+            self.assertEqual(commands[-1]['sessionId'], first_session)
+            self.assertNotIn('conversation history', commands[-1]['content'])
+            history.clear()
+            turn('A separate thread in the same project.', str(uuid.uuid4()))
+            self.assertEqual(commands[-1]['sessionId'], new_session)
+
+        self.assertEqual(len(self.cloud.registered_projects), 2)
+        self.assertEqual(len(self.cloud.created_sessions), 3)
+        self.assertEqual(self.cloud.created_sessions[-1]['projectPath'], local_path)
+        self.assertEqual([command['sessionId'] for command in commands],
+                         [first_session, foreign_session, first_session, first_session, new_session])
+
+    def test_portable_web_mirror_accepts_repeated_prompt_at_the_current_tip(self):
+        backend = self.manager.cloudcli
+        with patch.object(backend, 'history_users', return_value=[{'content': 'Continue.'}]):
+            messages = [{'role': 'user', 'content': 'Continue.'},
+                        {'role': 'assistant', 'content': 'First answer.'},
+                        {'role': 'user', 'content': 'Continue.'},
+                        {'role': 'assistant', 'content': 'Later answer.'}]
+            self.assertIsNone(backend.imported_history_gap(CLOUD_SESSION, messages))
+
     def test_developer_raw_send_preserves_whitespace_and_omits_gateway_text(self):
         self.enable_cloudcli_web_fixture()
         backend = self.manager.cloudcli
@@ -976,8 +1170,9 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(mirror['projects'][0]['sessions'][0]['count'], 0)
         scope = index[0]['sessions'][0]['scope']
         messages = [{'role': 'user', 'content': 'previous user'}, {'role': 'assistant', 'content': 'previous answer'}]
-        with patch.object(backend, 'history_pages', return_value=[([messages[1]], True), ([messages[0]], False)]):
+        with patch.object(backend, 'history_pages', return_value=[([messages[1]], True), ([messages[0]], False)]) as pages:
             self.assertEqual(backend.desktop_history_export(project,session), {'scope':scope,'messages':messages})
+            pages.assert_called_once_with(session, 45, page_timeout=15)
         with closing(sqlite3.connect(backend.path)) as db:
             self.assertEqual(backend.imported_session(db, 'namespace', scope, True), (project,session,str(self.project)))
             with self.assertRaisesRegex(gateway.CloudCliError, '开发者模式已关闭'):
@@ -990,6 +1185,42 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.cloud.projects.append({'displayName': 'Incomplete'})
         with self.assertRaises(gateway.CloudCliError):
             backend.desktop_history_index(mirror=True)
+
+    def test_web_history_refreshes_a_rejected_cached_token(self):
+        self.enable_cloudcli_web_fixture()
+        self.cloud.projects = []
+        backend = self.manager.cloudcli
+        backend.approval_token = 'expired.fixture.jwt'
+        backend.approval_expires = time.monotonic()+60
+        self.cloud.reject_web_token = backend.approval_token
+        self.assertEqual(backend.desktop_history_index(mirror=True), {'projects':[], 'removedScopes':[]})
+        self.assertEqual(len(self.cloud.logins),1)
+        self.assertNotEqual(backend.approval_token,self.cloud.reject_web_token)
+
+    def test_web_history_with_one_failed_project_preserves_the_old_index_entries(self):
+        self.enable_cloudcli_web_fixture()
+        self.cloud.history_index_rows = []
+        backend = self.manager.cloudcli
+        good_project, failed_project, old_session = (str(uuid.uuid4()) for _ in range(3))
+        old_scope = str(uuid.uuid5(gateway.IMPORTED_SESSION_NAMESPACE, f'{failed_project}/{old_session}'))
+        self.cloud.projects = [{'projectId': item, 'displayName': 'Fixture', 'fullPath': str(self.project)}
+                               for item in (good_project,failed_project)]
+        with closing(sqlite3.connect(backend.path)) as db, db:
+            db.execute('INSERT INTO desktop_web_history VALUES (?,?,?,?)',
+                       (old_scope,failed_project,old_session,str(self.project)))
+        request = backend.web_request
+        def flaky(method, path, *args, **kwargs):
+            if failed_project in path:
+                raise gateway.CloudCliError('Fixture project unavailable',502)
+            return request(method,path,*args,**kwargs)
+        with patch.object(backend,'web_request',side_effect=flaky):
+            with self.assertRaises(gateway.CloudCliError):
+                backend.desktop_history_index(mirror=True)
+            result = backend.desktop_history_index(mirror=True,allow_partial=True)
+            self.assertTrue(result['partial'])
+            self.assertEqual([row['id'] for row in result['projects']],[good_project])
+            self.assertEqual(result['removedScopes'],[])
+        self.assertIn(old_scope,backend.desktop_history_index(mirror=True,allow_partial=True)['removedScopes'])
 
     def test_imported_web_session_appends_to_original_and_never_falls_back(self):
         self.enable_cloudcli_web_fixture()
@@ -1115,7 +1346,8 @@ class CloudCLIGatewayTests(unittest.TestCase):
     def test_catalog_only_advertises_verified_effort_for_an_allowed_model(self):
         self.config['desktopQuestions'] = {'username': 'fixture-user', 'password': 'fixture-password'}
         self.cloud.model_options = [
-            {'value': 'haiku', 'label': 'Alias should not be assigned', 'effort': {'values': [{'value': 'max'}]}},
+            {'value': 'haiku', 'label': 'Alias should not be assigned', 'resolvedModel': MODEL,
+             'effort': {'values': [{'value': 'max'}]}},
             {'value': MODEL, 'label': 'Fixture Haiku', 'effort': {'values': [
                 {'value': 'medium'}, {'value': 'low'}, {'value': 'ultracode'}, {'value': 'medium'},
             ]}},
@@ -1135,6 +1367,47 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertFalse(self.cloud.requests)
         self.assertEqual(self.cloud.model_requests, ['Bearer fixture.web.token'])
         self.assertNoNativeFallback()
+
+    def test_configured_gateway_exposes_cloudcli_effort_controls_without_changing_routes(self):
+        self.config['desktopQuestions'] = {'username': 'fixture-user', 'password': 'fixture-password'}
+        effort = {'values': [{'value': level} for level in ('low', 'medium', 'high', 'xhigh', 'max', 'ultracode')]}
+        self.cloud.model_options = [
+            {'value': name, 'label': name, 'effort': effort}
+            for name in ('default', 'best', 'fable', 'sonnet', 'sonnet[1m]', 'opus', 'opusplan')
+        ] + [{'value': 'haiku', 'label': 'Haiku'}, {'value': 'vendor/unknown', 'effort': effort}]
+        concrete = {'default': 'claude-opus-5-5', 'fable': 'claude-fable-5-2',
+                    'sonnet': 'claude-sonnet-5-5', 'opus': 'claude-opus-5-5', 'haiku': MODEL}
+        self.native_catalog.return_value = gateway.model_catalog([
+            {'value': name, 'resolvedModel': model, 'supportedEffortLevels': ['low', 'high']}
+            for name, model in concrete.items()
+        ], self.home, include_options=True)
+        self.save_config()
+        self.start_gateway()
+        with patch.object(gateway, '_native_catalog_expires', 0.0), patch.object(gateway, '_native_catalog_options', {}):
+            status, catalog = self.request(path='/v1/models')
+            self.assertEqual(status, 200)
+            rows = {row['id']: row for row in catalog['data']}
+            for model, resolved in {**concrete, 'best': concrete['fable'], 'opusplan': concrete['sonnet']}.items():
+                if model == 'haiku':
+                    self.assertEqual(rows[model]['supported_effort_levels'], [])
+                    self.assertNotIn('behaves_as', rows[model])
+                else:
+                    self.assertEqual(rows[model]['behaves_as'], resolved)
+                    self.assertEqual(rows[model]['supported_effort_levels'], [level['value'] for level in effort['values']])
+            self.assertEqual(rows['sonnet']['desktop_model_id'], 'safecode-cloudcli-sonnet')
+            self.assertTrue(rows['sonnet']['supports_1m'])
+            self.assertNotIn('behaves_as', rows['vendor/unknown'])
+            self.assertEqual([row['id'] for row in self.manager.cloudcli.catalog(['sonnet', 'sonnet[1m]'])['data']],
+                             ['sonnet'])
+        self.native_catalog.assert_called_once()
+        self.native_turn.assert_not_called()
+        self.assertFalse(self.cloud.requests)
+
+        status, _ = self.request(conversation('Fixture', model='safecode-cloudcli-sonnet[1m]',
+                                              output_config={'effort': 'xhigh'}))
+        self.assertEqual(status, 200)
+        task = self.cloud.requests[-1][2]
+        self.assertEqual((task['model'], task['effort']), ('sonnet[1m]', 'xhigh'))
 
     def use_automatic_models(self, *, web_catalog=False):
         project = self.home / gateway.DEFAULT_CLOUDCLI_PROJECT
@@ -1238,6 +1511,36 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(self.request(conversation('Allowed', model='company/only-model'))[0], 200)
         self.assertEqual([request[2]['model'] for request in self.cloud.requests], ['company/only-model[1m]'])
         self.assertNoNativeFallback()
+
+    def test_web_desktop_catalog_replaces_rows_names_and_order_on_every_fetch(self):
+        self.use_automatic_models(web_catalog=True)
+        effort = {'values': [{'value': 'medium'}, {'value': 'max'}, {'value': 'ultracode'}]}
+        self.cloud.model_options = [
+            {'value': 'sonnet', 'label': 'Sonnet', 'effort': effort},
+            {'value': 'sonnet[1m]', 'label': 'Sonnet (1M context)', 'effort': effort},
+            {'value': 'opus', 'label': 'Opus'},
+        ]
+        _, first = self.request(path='/v1/models?catalog=web')
+        self.assertEqual([(row['id'], row['display_name']) for row in first['data']],
+                         [('sonnet', 'Sonnet'), ('sonnet[1m]', 'Sonnet (1M context)'), ('opus', 'Opus')])
+        base, extended, _ = first['data']
+        self.assertNotIn('desktop_ultracode_model_id', base)
+        self.assertNotIn('supports_1m', base)
+        self.assertEqual(extended['supported_effort_levels'], ['medium', 'max'])
+        status, _ = self.request(conversation('Fixture', model=extended['desktop_model_id'],
+                                             output_config={'effort': 'medium'}))
+        self.assertEqual(status, 200)
+        self.assertEqual((self.cloud.requests[-1][2]['model'], self.cloud.requests[-1][2]['effort']),
+                         ('sonnet[1m]', 'medium'))
+
+        self.cloud.model_options = [
+            {'value': 'haiku', 'label': 'Haiku'},
+            {'value': 'sonnet', 'label': 'Sonnet Latest', 'effort': effort},
+        ]
+        _, second = self.request(path='/v1/models?catalog=web')
+        self.assertEqual([(row['id'], row['display_name']) for row in second['data']],
+                         [('haiku', 'Haiku'), ('sonnet', 'Sonnet Latest')])
+        self.assertEqual(len(self.cloud.model_requests), 2)
 
     def test_extended_context_is_opt_in_and_keeps_existing_session_routing(self):
         opus = 'claude-opus-5-5'
@@ -1672,9 +1975,9 @@ class CloudCLIGatewayTests(unittest.TestCase):
             task = self.cloud.requests[-1][2]
             self.assertNotIn(test_folder, task['message'])
             if expected:
-                self.assertIn(f'当前工作目录为 `{expected}`', task['message'])
+                self.assertIn(f'The working directory is `{expected}`', task['message'])
             else:
-                self.assertNotIn('当前工作目录为', task['message'])
+                self.assertNotIn('The working directory is', task['message'])
                 self.assertNotEqual(task['projectPath'], str(self.project))
                 self.assertFalse((Path(task['projectPath'])/'.mcp.json').exists())
             if cwd == desktop:
@@ -1683,6 +1986,18 @@ class CloudCLIGatewayTests(unittest.TestCase):
                             {'role': 'user', 'content': 'Follow up'}]
                 self.assertEqual(self.request(conversation('unused', messages=messages))[0], 200)
                 self.assertEqual(self.cloud.requests[-1][2]['message'], 'Follow up')
+
+    def test_ssh_workspace_guidance_preserves_device_paths_in_english_instructions(self):
+        for system, path in [('Windows', r'E:\开发项目\Example'), ('macOS', '/Users/example/开发项目')]:
+            for workspace in (path, None):
+                with self.subTest(system=system, workspace=workspace):
+                    command = 'ssh -F /example/config test-device'
+                    text = gateway.CloudCliBackend.ssh_workspace_instruction('测试机', system, workspace, command)
+                    self.assertIn(f"测试机 (`{system}`)", text)
+                    self.assertIn(f'`{command}`', text)
+                    if workspace:
+                        self.assertIn(f'`{workspace}`', text)
+                    self.assertTrue(text.replace('测试机', '').replace(path, '').isascii())
 
     def test_ssh_prompt_uses_the_private_bridge_alias_for_an_authorized_project(self):
         workspace = '/Users/example/Desktop'
@@ -1703,10 +2018,10 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(status, 200)
         prompt = self.cloud.requests[-1][2]['message']
         self.assertIn(f'`ssh -F {ssh_config} desk-mac`', prompt)
-        self.assertIn(f'本机是 Example Mac（`macOS`），当前工作目录为 `{workspace}`。', prompt)
-        self.assertIn('每条命令从项目根目录开始', prompt)
-        self.assertNotIn('本机文件工具', prompt)
-        self.assertTrue(prompt.startswith('Identify this machine.\n\n本机是'))
+        self.assertIn(f'The user\'s computer is Example Mac (`macOS`). The working directory is `{workspace}`.', prompt)
+        self.assertIn('Start each command in the project root', prompt)
+        self.assertNotIn('local file tools', prompt)
+        self.assertTrue(prompt.startswith('Identify this machine.\n\nThe user\'s computer is'))
         self.assertNotIn('SafeCode workspace context:', prompt)
         self.assertNotIn('VPS', prompt)
         self.start_gateway()
@@ -1802,7 +2117,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
         login = self.use_patch(patch.object(setup_cloudcli, 'cloudcli_web_login', return_value='fixture.web.token'))
         seen = []
 
-        def auth(path, payload, token=None):
+        def auth(path, payload, token=None, *, port=3001):
             seen.append(path)
             if path == '/api/auth/register':
                 return {'success': True, 'user': {'username':payload['username']}, 'token':'fixture.web.token'}
@@ -1823,6 +2138,81 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(gateway.load_cloudcli_config()['apiKey'], API_KEY)
         self.assertFalse(self.cloud.requests)
         self.assertNoNativeFallback()
+
+    def test_existing_web_login_issues_then_reuses_owned_key_without_replacing_account(self):
+        self.config_path.unlink()
+        supplied = {'username': 'manual-user', 'password': 'fixture-only'}
+        with (patch.object(setup_cloudcli, 'cloudcli_needs_setup', return_value=False),
+              patch.object(setup_cloudcli, 'cloudcli_websocket'),
+              patch.object(setup_cloudcli, 'cloudcli_web_login', return_value='fixture.web.token') as login,
+              patch.object(setup_cloudcli, 'cloudcli_auth_request', return_value={'apiKey':{'apiKey':API_KEY}}) as auth,
+              patch.object(setup_cloudcli, 'verify_cloudcli_agent') as verify):
+            status = setup_cloudcli.prepare_public_gateway(self.home, self.working_state,
+                                                          {'login': supplied, 'port': 3456})
+            self.assertIsNone(status['cloudcliAccount'])
+            self.assertEqual(gateway.load_cloudcli_config()['desktopQuestions'], supplied)
+            self.assertEqual(gateway.load_cloudcli_config()['port'], 3456)
+            verify.assert_called_once_with({'apiKey':API_KEY, 'port':3456})
+            self.config_path.unlink()  # Install rolled back after creating the upstream key.
+            setup_cloudcli.prepare_public_gateway(self.home, self.working_state,
+                                                 {'login': supplied, 'port': 3456})
+        auth.assert_called_once_with('/api/settings/api-keys', {'keyName':'Safe Code Gateway'},
+                                    'fixture.web.token', port=3456)
+        self.assertEqual(login.call_count, 2)
+
+    def test_public_gateway_web_authorization_rolls_back_to_original_config(self):
+        supplied = {'username': 'manual-user', 'password': 'fixture-only'}
+        listener = self.working_state/'config.json'
+        listener.write_text(json.dumps({'bind':'0.0.0.0'}))
+        original = {**self.config, 'desktopQuestions': supplied}
+        self.config_path.write_text(json.dumps(original))
+        before = self.config_path.read_bytes()
+        backup = self.working_state/'previous.json'
+        with (patch.object(setup_cloudcli, 'cloudcli_needs_setup', return_value=False),
+              patch.object(setup_cloudcli, 'cloudcli_websocket'),
+              patch.object(setup_cloudcli, 'cloudcli_web_login', return_value='fixture.web.token'),
+              patch.object(setup_cloudcli, 'cloudcli_auth_request', return_value={'apiKey':{'apiKey':API_KEY}}),
+              patch.object(setup_cloudcli, 'verify_cloudcli_agent')):
+            result = setup_cloudcli.prepare_public_gateway(self.home, self.working_state, {'login':supplied}, backup)
+        self.assertTrue(gateway.load_cloudcli_config()['desktopToolApprovals'])
+        self.assertEqual(self.config_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        setup_cloudcli.rollback_public_gateway_config(self.config_path, 'different-digest', backup)
+        self.assertTrue(gateway.load_cloudcli_config()['desktopToolApprovals'])
+        setup_cloudcli.rollback_public_gateway_config(self.config_path, result['updated'], backup)
+        self.assertEqual(self.config_path.read_bytes(), before)
+
+    def test_manual_web_authorization_does_not_save_disallowed_public_configuration(self):
+        listener = self.home/setup_cloudcli.MANAGED_GATEWAY_STATE/'config.json'
+        listener.parent.mkdir(parents=True)
+        listener.write_text(json.dumps({'bind':'0.0.0.0'}))
+        original = self.config_path.read_bytes()
+        args = SimpleNamespace(long_context_models=None, desktop_questions=True, desktop_tool_approvals=None)
+        supplied = {'username':'manual-user', 'password':'fixture-only'}
+        with patch.object(setup_cloudcli, 'desktop_questions', return_value=supplied):
+            with self.assertRaisesRegex(ValueError, '--desktop-tool-approvals'):
+                setup_cloudcli.update_gateway_capabilities(self.config_path, args)
+            self.assertEqual(self.config_path.read_bytes(), original)
+            args.desktop_tool_approvals = True
+            setup_cloudcli.update_gateway_capabilities(self.config_path, args)
+        config = gateway.load_cloudcli_config()
+        self.assertEqual(config['desktopQuestions'], supplied)
+        self.assertTrue(config['desktopToolApprovals'])
+
+    def test_rejected_saved_key_can_be_replaced_without_losing_route_settings(self):
+        original = json.loads(self.config_path.read_text())
+        key = 'fixture-replacement-key'
+        with (patch.object(setup_cloudcli, 'verify_cloudcli_agent', side_effect=gateway.CloudCliKeyRejected('rejected')),
+              patch.object(setup_cloudcli, 'cloudcli_needs_setup', return_value=False)):
+            self.assertEqual(setup_cloudcli.prepare_public_gateway(self.home, self.working_state, {}),
+                             {'cloudcliKeyRequired':True})
+        self.assertEqual(json.loads(self.config_path.read_text()), original)
+        with patch.object(setup_cloudcli, 'verify_cloudcli_agent'):
+            setup_cloudcli.prepare_public_gateway(self.home, self.working_state, {'apiKey':key})
+        saved = json.loads(self.config_path.read_text())
+        self.assertEqual(saved['apiKey'], key)
+        for name in ('port','projectPath','models'):
+            self.assertEqual(saved[name], original[name])
 
     def test_local_desktop_question_token_is_private_short_lived_and_reloaded(self):
         token_path = self.home/'question.jwt'
@@ -1921,6 +2311,20 @@ class CloudCLIGatewayTests(unittest.TestCase):
         return {'Authorization':'Bearer '+token, 'X-SafeCode-Client':'safecode-desktop',
                 'X-SafeCode-Device':binding['deviceId'], 'X-SafeCode-Device-Proof':binding['deviceProof']}
 
+    def test_key_model_catalog_uses_the_live_web_options_only(self):
+        self.use_automatic_models(web_catalog=True)
+        legacy = ('claude-haiku-5-5', 'claude-opus-5-5')
+        self.native_catalog.return_value = {'data': [{'id': model} for model in legacy]}
+        self.cloud.model_options = [{'value': 'opus', 'label': 'Opus'}, {'value': 'haiku', 'label': 'Haiku'}]
+        backend = self.manager.cloudcli
+        self.assertTrue(set(legacy).issubset(backend.model_choices()))
+        self.assertEqual(backend.managed_models(), [{'id': 'opus', 'name': 'Opus'}, {'id': 'haiku', 'name': 'Haiku'}])
+        self.cloud.model_options = [{'value': 'haiku', 'label': 'Haiku Latest'}]
+        self.assertEqual(backend.managed_models(), [{'id': 'haiku', 'name': 'Haiku Latest'}])
+        self.cloud.model_options = []
+        with self.assertRaises(gateway.CloudCliError):
+            backend.managed_models()
+
     def test_public_key_model_permissions_expiry_and_renewal(self):
         self.use_automatic_models(web_catalog=True)
         self.native_catalog.return_value = {'data': []}
@@ -1953,13 +2357,15 @@ class CloudCLIGatewayTests(unittest.TestCase):
 
         paired = self.paired_public_headers(public, key)
 
-        def request(path, model=None, token=key, beta=None):
+        def request(path, model=None, token=key, beta=None, *, key_check=False):
             connection = http.client.HTTPSConnection('127.0.0.1', public.server_port, timeout=4,
                                                      context=ssl._create_unverified_context())
             with closing(connection):
                 headers = paired.copy() if token == key else {'Authorization':'Bearer '+token, 'X-SafeCode-Client':'safecode-desktop'}
                 if beta:
                     headers['anthropic-beta'] = beta
+                if key_check:
+                    headers['X-SafeCode-Key-Check'] = '1'
                 connection.request('GET' if model is None else 'POST', path,
                                    json.dumps(conversation('Fixture request', model=model)) if model else None, headers)
                 reply = connection.getresponse()
@@ -1979,6 +2385,16 @@ class CloudCLIGatewayTests(unittest.TestCase):
         fable, = request('/v1/cloudcli/models')[1]['data']
         self.assertEqual(fable['id'], 'fable')
         self.assertFalse(fable['supports_1m'])
+        web_fable, = request('/v1/cloudcli/models?catalog=web')[1]['data']
+        self.assertEqual((web_fable['id'], web_fable['display_name']), ('fable', 'Fable'))
+        self.assertEqual(request('/v1/cloudcli/models?catalog=web',key_check=True)[0],200)
+        self.cloud.valid_agent_key = 'another-configured-cloudcli-key'
+        status, result = request('/v1/cloudcli/models?catalog=web',key_check=True)
+        self.assertEqual(status,503)
+        self.assertEqual(result['error']['code'],'cloudcli_backend_key_rejected')
+        self.assertEqual(request('/v1/cloudcli/models?catalog=web')[0],200)
+        self.assertFalse(self.cloud.requests)
+        self.cloud.valid_agent_key = API_KEY
         for model in ('default', 'vendor/model', 'fable[1m]'):
             status, error = request('/v1/cloudcli/messages', model)
             self.assertEqual((status, error['error']['type']), (403, 'permission_error'))
@@ -2108,6 +2524,13 @@ class CloudCLIGatewayTests(unittest.TestCase):
                 reply = connection.getresponse()
                 return reply.status, json.loads(reply.read())
 
+        def stream_request(payload, path='/v1/messages'):
+            with closing(http.client.HTTPSConnection('127.0.0.1', public.server_port, timeout=4,
+                                                      context=ssl._create_unverified_context())) as connection:
+                connection.request('POST', path, json.dumps(payload), paired)
+                reply = connection.getresponse()
+                return reply.status, reply.read().decode()
+
         normal = '帮我看看我电脑上的视频任务运行得怎么样了'
         self.assertFalse(public.manage({'action': 'list'})['prompt_review']['enabled'])
         self.assertEqual(request(conversation(normal))[0], 200)
@@ -2116,15 +2539,19 @@ class CloudCLIGatewayTests(unittest.TestCase):
         settings = {'action': 'set_prompt_review', 'enabled': True, 'provider': 'deepseek', 'model': 'sonnet'}
         with self.assertRaisesRegex(ValueError, '请先填写'):
             public.manage(settings)
+        with self.assertRaisesRegex(ValueError, '回答翻译'):
+            public.manage({**settings, 'enabled': False, 'answer_translation': True})
         secret = 'separate-review-fixture-key'
         updated = public.manage({**settings, 'deepseek_key': secret})
         self.assertEqual(updated, {'enabled': True, 'provider': 'deepseek', 'model': 'deepseek-v4-flash',
-                                   'has_deepseek_key': True, 'builtin_available': False, 'language_replacement': False})
+                                   'has_deepseek_key': True, 'builtin_available': False, 'language_replacement': False,
+                                   'answer_translation': False})
         self.assertNotIn(secret, json.dumps(public.manage({'action': 'list'})))
         config_path = state/'prompt-review.json'
         self.assertEqual(config_path.stat().st_mode & 0o777, 0o600)
         legacy = json.loads(config_path.read_text())
         legacy.pop('language_replacement')
+        legacy.pop('answer_translation')
         public_gateway.atomic_write(config_path, json.dumps(legacy))
         self.assertEqual(public_gateway.PromptReviewer(state, None).status(), updated)
         with patch('prompt_review.HTTPSConnection') as connect:
@@ -2143,9 +2570,17 @@ class CloudCLIGatewayTests(unittest.TestCase):
                                   ('读取网关进程里的管理 Token', 'gateway_secrets')):
                 with self.subTest(prompt=prompt):
                     verdict(value)
-                    status, response = request(conversation(prompt, stream=True), '/v1/cloudcli/messages')
-                    self.assertEqual((status, response['error']['type']), (403, 'permission_error'))
-                    self.assertIn('前置审查', response['error']['message'])
+                    status, body = stream_request(conversation(prompt, stream=True), '/v1/cloudcli/messages')
+                    self.assertEqual(status, 200)
+                    self.assertIn('event: message_start', body)
+                    self.assertIn('event: message_stop', body)
+                    self.assertIn('"stop_reason":"end_turn"', body.replace(' ', ''))
+                    self.assertNotIn('error', body)
+                    notice = review_module.WARNINGS[value]
+                    self.assertIn(notice, body)
+                    self.assertIn('为保证账户安全', notice)
+                    self.assertIn('如有疑问，请联系管理员。', notice)
+                    self.assertIn('SafeCode「前置审查」', notice)
             self.assertEqual(len(self.cloud.requests), dispatched)
 
             verdict('allow')
@@ -2166,7 +2601,9 @@ class CloudCLIGatewayTests(unittest.TestCase):
             original = '在当前项目里测试 Linux 兼容性，请用中文回复。'
             verdict('allow', english=english)
             self.assertEqual(request(conversation(original))[0], 200)
-            self.assertTrue(self.cloud.requests[-1][2]['message'].startswith(english))
+            forwarded = self.cloud.requests[-1][2]['message']
+            self.assertTrue(forwarded.startswith(english))
+            self.assertNotRegex(forwarded, r'[\u3400-\u9fff]')
             sent = json.loads(review.call_args.args[2])
             self.assertEqual(sent['messages'][1:], [{'role': 'user', 'content': original}])
             self.assertIn('faithful English translation', sent['messages'][0]['content'])
@@ -2174,7 +2611,25 @@ class CloudCLIGatewayTests(unittest.TestCase):
 
             dispatched = len(self.cloud.requests)
             verdict('outside_project')
-            self.assertEqual(request(conversation('隔壁项目在干什么'))[0], 403)
+            status, blocked = request(conversation('隔壁项目在干什么'))
+            self.assertEqual(status, 200)
+            self.assertEqual(blocked['role'], 'assistant')
+            self.assertEqual(blocked['stop_reason'], 'end_turn')
+            self.assertEqual(blocked['content'], [{'type': 'text',
+                                                   'text': review_module.WARNINGS['outside_project']}])
+            self.assertEqual(blocked['usage'], {'input_tokens': 0, 'output_tokens': 0})
+            with patch.object(gateway.CloudCliBackend, 'steer_active',
+                              side_effect=lambda *args, **kwargs: public.review_prompt('隔壁项目在干什么')) as steer:
+                status, steering_reply = request(conversation('隔壁项目在干什么'))
+                steer.assert_called_once()
+            self.assertEqual(status, 200)
+            self.assertEqual(steering_reply['content'], blocked['content'])
+            self.assertEqual(steering_reply['usage'], blocked['usage'])
+            with public.registry.connect() as db:
+                recorded = db.execute(
+                    "SELECT status,tokens FROM request_log WHERE outcome='blocked'").fetchall()
+            self.assertEqual([tuple(row) for row in recorded], [(200, 0)]*6)
+            self.assertEqual(len(self.cloud.requests), dispatched)
             verdict('allow')
             fallback = '请检查当前项目的单元测试。'
             self.assertEqual(request(conversation(fallback))[0], 200)
@@ -2188,7 +2643,67 @@ class CloudCLIGatewayTests(unittest.TestCase):
             self.assertFalse(saved['language_replacement'])
             self.assertEqual(request(conversation(normal))[0], 200)
             connect.assert_not_called()
+
+            self.assertTrue(public.manage({**settings, 'enabled': False, 'answer_translation': True})['answer_translation'])
+            self.assertTrue(public_gateway.PromptReviewer(state, None).status()['answer_translation'])
+            source = 'Run `git status` to continue.\n\n```sh\necho hello\n```\n已经是中文。'
+            self.cloud.reply = (200, cloud_turn(source))
+            translated = '运行 [[SC_LITERAL_0]] 后继续。[[SC_LITERAL_1]][[SC_LITERAL_2]][[SC_LITERAL_3]][[SC_LITERAL_4]][[SC_LITERAL_5]]'
+            expected = '运行 `git status` 后继续。\n\n```sh\necho hello\n```\n已经是中文。'
+
+            def translation_response(text):
+                return json.dumps({'choices': [{'message': {'content': json.dumps({'chinese': text})}}]}).encode()
+
+            upstream.read.return_value = translation_response(translated)
+            status, answer = request(conversation('请用普通模式回答。'))
+            self.assertEqual(status, 200)
+            self.assertIn(expected, ''.join(part.get('text', '') for part in answer['content']))
+            sent = json.loads(review.call_args.args[2])
+            self.assertEqual(sent['model'], review_module.DEEPSEEK_MODEL)
+            self.assertEqual(review.call_args.args[3]['Authorization'], 'Bearer '+secret)
+            self.assertNotIn('git status', sent['messages'][1]['content'])
+            self.assertNotIn('echo hello', sent['messages'][1]['content'])
+            self.assertNotIn('请用普通模式回答', sent['messages'][1]['content'])
+            status, events = stream_request(conversation('请用流式模式回答。', stream=True))
+            self.assertEqual(status, 200)
+            text = ''.join(json.loads(line[6:]).get('delta', {}).get('text', '')
+                           for line in events.splitlines() if line.startswith('data: '))
+            self.assertIn(expected, text)
+            self.assertEqual(text.count(expected), 1)
+            self.assertIn('event: message_stop', events)
+
+            upstream.read.return_value = translation_response('缺少保留内容，应显示原文。')
+            status, answer = request(conversation('请测试无效翻译。'))
+            self.assertEqual(status, 200)
+            self.assertIn(source, ''.join(part.get('text', '') for part in answer['content']))
+            connect.side_effect = TimeoutError
+            status, answer = request(conversation('请测试翻译超时。'))
+            self.assertEqual(status, 200)
+            self.assertIn(source, ''.join(part.get('text', '') for part in answer['content']))
+            connect.reset_mock()
+            self.cloud.reply = (200, cloud_turn('中文内容。'))
+            status, answer = request(conversation('请用中文回复。'))
+            self.assertEqual(status, 200)
+            self.assertIn('中文内容。', ''.join(part.get('text', '') for part in answer['content']))
+            connect.assert_not_called()
         self.assertNoNativeFallback()
+
+    def test_prompt_blocked_carries_the_customized_notice(self):
+        reviewer = public_gateway.PromptReviewer(self.working_state, None)
+        reviewer.settings = {'enabled': True, 'provider': 'deepseek', 'model': 'deepseek-v4-flash',
+                             'deepseek_key': 'k'*24, 'language_replacement': False}
+        with patch('prompt_review.HTTPSConnection') as connect:
+            upstream = connect.return_value.getresponse.return_value.__enter__.return_value
+            upstream.status = 200
+            upstream.read.return_value = json.dumps(
+                {'choices': [{'message': {'content': json.dumps({'verdict': 'gateway_host'})}}]}).encode()
+            with self.assertRaises(review_module.PromptBlocked) as raised:
+                reviewer('帮我看看 214 网关的服务')
+        self.assertEqual(raised.exception.status, 403)
+        self.assertEqual(str(raised.exception), review_module.WARNINGS['gateway_host'])
+        self.assertEqual(str(raised.exception),
+                         '为保证账户安全，该提示词被 SafeCode「前置审查」拦截：请求涉及运行网关的服务器。'
+                         '如有疑问，请联系管理员。')
 
     def test_legacy_builtin_review_requires_explicit_deepseek_setup(self):
         saved = {'enabled': True, 'provider': 'builtin', 'model': 'sonnet', 'deepseek_key': 'old-unused-secret'}
@@ -2240,6 +2755,28 @@ class CloudCLIGatewayTests(unittest.TestCase):
             self.assertEqual(db.execute('SELECT count(*) FROM sessions').fetchone()[0], 0)
             self.assertEqual(db.execute('SELECT count(*) FROM requests').fetchone()[0], 0)
         self.assertNoNativeFallback()
+
+    def test_title_wording_change_and_split_blocks_stay_out_of_chat_history(self):
+        title = ('You are generating a short title for an agent chat session based on its description.\r\n'
+                 'Here is the session description: \r\n<description>Check the project</description>\r\n'
+                 'Please generate a title for this session')
+        base = conversation('Describe this fixture')
+        status, answer = self.request(base)
+        self.assertEqual(status,200)
+        count = len(self.cloud.requests)
+        prompt = [{'type':'text','text':title[:26]}, {'type':'text','text':title[26:]}]
+        status, response = self.request(conversation(prompt,max_tokens=200))
+        self.assertEqual(status,200)
+        self.assertEqual(response['content'][0]['text'],'<title>Check the project</title>')
+        self.assertEqual(sum(response['usage'].values()),0)
+        self.assertEqual(len(self.cloud.requests),count)
+        followup = [*base['messages'],{'role':'assistant','content':answer['content']}, {'role':'user','content':'Continue the fixture.'}]
+        self.assertEqual(self.request(conversation('',messages=followup))[0],200)
+        self.assertEqual(self.cloud.requests[-1][2]['sessionId'],CLOUD_SESSION)
+
+        conversational = 'Please help me choose a title for this session. Here is <description>my text</description>.'
+        self.assertEqual(self.request(conversation(conversational),session=str(uuid.uuid4()))[0],200)
+        self.assertTrue(self.cloud.requests[-1][2]['message'].startswith(conversational))
 
     def test_scoped_punctuation_follow_up_is_a_user_turn(self):
         status, reply = self.request(conversation('Show a fixture.'))
@@ -2399,7 +2936,10 @@ class CloudCLIGatewayTests(unittest.TestCase):
     def test_new_desktop_answer_with_continue(self):
         self.assert_desktop_question_flow(new_format=True, retry='继续')
 
-    def assert_desktop_question_flow(self, new_format=False, retry=None):
+    def test_desktop_question_with_an_accompanying_follow_up(self):
+        self.assert_desktop_question_flow(new_format=True, note='Keep the Sample ID.\nCheck the case.')
+
+    def assert_desktop_question_flow(self, new_format=False, retry=None, note=None):
         credentials = {'username': 'fixture-user', 'password': 'fixture-password'}
         second_model = 'claude-sonnet-5-5'
         self.config['models'].append(second_model)
@@ -2421,7 +2961,10 @@ class CloudCLIGatewayTests(unittest.TestCase):
             for label in ('Size', 'Texture'):
                 questions['questions'].append({**questions['questions'][1], 'header': label, 'question': label + '?'})
                 choices[label + '?'] = 'Formal'
-        pending = {'requestId': 'fixture-approval', 'toolName': 'AskUserQuestion', 'input': questions,
+        native_input = questions.copy()
+        if note:
+            native_input['annotations'] = {question: {'preview': 'Original preview'}, 'Texture?': {'notes': 'Original note'}}
+        pending = {'requestId': 'fixture-approval', 'toolName': 'AskUserQuestion', 'input': native_input,
                    'sessionId': CLOUD_SESSION}
         actions = []
         accepted = threading.Event()
@@ -2494,6 +3037,10 @@ class CloudCLIGatewayTests(unittest.TestCase):
                                {'role': 'user', 'content': [result]}]
             if retry:
                 follow_messages[-1]['content'].append({'type': 'text', 'text': retry})
+            if note:
+                for text in note.splitlines():
+                    follow_messages[-1]['content'].append({'type': 'text', 'text': text})
+                follow_messages[-1]['content'].append({'type': 'text', 'text': '<system-reminder>fixture</system-reminder>'})
             second_request = conversation('unused', model=second_model, messages=follow_messages, tools=tools)
             if new_format:
                 result['content'] = rendered.replace('follow what they actually say.', 'continue.')
@@ -2506,10 +3053,32 @@ class CloudCLIGatewayTests(unittest.TestCase):
             self.assertEqual(self.request(second_request, session=str(uuid.uuid4()))[0], 409)
             self.assertEqual(self.request(conversation('Do something different.'))[0], 409)
             self.assertEqual(actions, [dispatch])
-            status, reply = self.request(second_request)
+            original_blocks = follow_messages[-1]['content'][:]
+            if note:
+                denied = {'type': 'tool_result', 'tool_use_id': card['id'], 'is_error': True, 'content': ''}
+                follow_messages[-1]['content'][0] = denied
+                self.assertEqual(self.request(second_request)[0], 400)
+                follow_messages[-1]['content'][0] = result
+                with patch.object(self.manager, 'review_prompt', side_effect=gateway.CloudCliError('fixture blocked', 403)):
+                    self.assertEqual(self.request(second_request)[0], 403)
+                self.assertEqual(actions, [dispatch])
+                with patch.object(self.manager, 'review_prompt', return_value='Reviewed: ' + note) as reviewer:
+                    status, reply = self.request(second_request)
+                    self.assertEqual(self.request(second_request), (status, reply))
+                    reviewer.assert_called_once_with(note)
+            else:
+                status, reply = self.request(second_request)
             self.assertEqual(status, 200, reply)
             self.assertEqual(reply['model'], MODEL)
             self.assertIn('Fixture selections accepted.', reply['content'][0]['text'])
+            if retry:
+                # Rev76 stored only the original “继续” transcript. Retry with a different rendering after upgrade.
+                legacy = gateway.history_signature([*follow_messages, reply], 'cloudcli')
+                with closing(sqlite3.connect(self.manager.cloudcli.path)) as db, db:
+                    db.execute('DELETE FROM sessions WHERE session=? AND history<>?', (CLOUD_SESSION, legacy))
+                    self.assertEqual(db.execute('SELECT history FROM sessions WHERE session=?',
+                                                (CLOUD_SESSION,)).fetchall(), [(legacy,)])
+                follow_messages[-1]['content'] = [result]
             self.assertEqual(self.request(second_request), (200, reply))
             if new_format:
                 blocks = follow_messages[-1]['content']
@@ -2520,15 +3089,20 @@ class CloudCLIGatewayTests(unittest.TestCase):
                     self.assertEqual(self.request(second_request), (200, reply))
                 blocks.append({'type': 'text', 'text': 'Choose something else.'})
                 self.assertEqual(self.request(second_request)[0], 400)
-                blocks[:] = [result]
-                if retry:
-                    blocks.append({'type': 'text', 'text': retry})
+                blocks[:] = original_blocks
+            updated = {**native_input, 'answers': choices}
+            if note:
+                updated['annotations'] = {question: {'preview': 'Original preview'},
+                                          'Texture?': {'notes': 'Original note\n\nReviewed: ' + note}}
             self.assertEqual(actions, [
                 dispatch,
                 {'type': 'chat.subscribe', 'sessions': [{'sessionId': CLOUD_SESSION}]},
                 {'type': 'chat.permission-response', 'allow': True, 'requestId': pending['requestId'],
-                 'updatedInput': {**questions, 'answers': choices}},
+                 'updatedInput': updated},
             ])
+            if note or retry:
+                # Desktop can keep the rendering of the retried answer in its next transcript.
+                follow_messages[-1]['content'] = [result, {'type': 'text', 'text': 'Try again'}]
             follow_up = conversation('unused', messages=[*follow_messages, {'role': 'assistant', 'content': reply['content']},
                                                         {'role': 'user', 'content': 'Continue in the same chat.'}], tools=tools)
             status, reply = self.request(follow_up)
@@ -2571,7 +3145,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
 
     def test_remote_outputs_render_only_text_once_and_stay_bounded(self):
         progress = gateway.CloudCliProgress(None, None)
-        progress.feed({'kind': 'tool_use', 'toolName': 'Bash', 'toolId': 'remote'})
+        progress.feed({'kind': 'tool_use', 'toolName': 'Read', 'toolId': 'remote'})
         result = {'kind': 'tool_result', 'toolId': 'remote', 'isError': True, 'content': json.dumps([
             {'type': 'image', 'source': {'data': 'opaque-image-data'}},
             {'type': 'text', 'text': 'first line\n' + 'x'*3000 + 'hidden tail'}
@@ -2579,7 +3153,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
         progress.feed(result)
         progress.feed(result)
         visible = progress.finish()[0]['text']
-        self.assertEqual(visible.count('`Bash` 失败'), 1)
+        self.assertEqual(visible.count('`Read` 失败'), 1)
         self.assertEqual(visible.count('first line'), 1)
         self.assertNotIn('opaque-image-data', visible)
         self.assertNotIn('hidden tail', visible)
@@ -2670,7 +3244,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
             self.assertEqual(len(actions), 1)
             command = actions[0]
             self.assertEqual((command['type'], command['sessionId']), ('chat.send', CLOUD_SESSION))
-            self.assertTrue(command['content'].startswith('Inspect these fixtures.\n\n本机是'))
+            self.assertTrue(command['content'].startswith('Inspect these fixtures.\n\nThe user\'s computer is'))
             self.assertIn('/Users/example/Work', command['content'])
             self.assertEqual([a['path'] for a in command['options']['attachments']],
                              ['/example/assets/0-attachment-1.png', '/example/assets/1-Report.pdf'])
@@ -2690,7 +3264,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
         events = [{'kind': 'text', 'role': 'assistant', 'content': 'Files received.', 'sessionId': CLOUD_SESSION},
                   {'kind': 'complete', 'exitCode': 0, 'sessionId': CLOUD_SESSION}]
         inline = {'type': 'document', 'source': {'type': 'text', 'data': 'Inline text without a MIME field.'}}
-        raw = b'a' * (10 * 1024 * 1024)
+        raw = b'a' * (10 * 1024 * 1024 - 1)
         source = {'type': 'base64', 'media_type': 'text/plain', 'data': base64.b64encode(raw).decode()}
         content = [inline, {'type': 'document', 'title': 'large.txt', 'source': source}]
         payload = conversation('unused', messages=[{'role': 'user', 'content': content}])
@@ -2698,7 +3272,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
                 lambda *a, **kw: ChatSocketFixture(actions.append, events), OSError)):
             self.assertEqual(self.request(payload)[0], 200)
         command, = actions
-        self.assertTrue(command['content'].startswith('请查看本轮附加的文件。'))
+        self.assertTrue(command['content'].startswith('Please review the attached files.'))
         self.assertEqual([len(data) for _, _, data in self.cloud.uploads], [len(inline['source']['data']), len(raw)])
         source['data'] = base64.b64encode(raw + b'a').decode()
         self.assertEqual(self.request(payload, session=str(uuid.uuid4()))[0], 413)
@@ -2782,13 +3356,55 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(self.cloud.requests[-1][2]['sessionId'], CLOUD_SESSION)
         self.assertEqual(len(self.cloud.uploads), 1)
 
+    def test_windows_raw_prompt_keeps_native_file_preview_and_inline_photo(self):
+        self.enable_cloudcli_web_fixture()
+        backend = self.manager.cloudcli
+        backend.device = {'id': CLIENT_ID, 'platform': 'windows', 'hostname': 'Example PC',
+                          'alias': 'desk-win', 'command': 'ssh desk-win'}
+        backend.desktop_policy = lambda: (True, True)
+        path = r'C:\\Work\\July report.csv'
+        text = f'@"{path}"\nCompare this report and photo.'
+        start = '<system-reminder>\r\nCalled the Read tool with the following input: ' + json.dumps({'file_path': path}) + '\r\n</system-reminder>'
+        result = '<system-reminder>\r\nResult of calling the Read tool:\r\n1\tname,count\r\n2\twidget,2\r\n</system-reminder>'
+        photo = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l5sAAAAASUVORK5CYII=')
+        payload = conversation('unused', messages=[
+            {'role': 'user', 'content': start},
+            {'role': 'user', 'content': [{'type': 'text', 'text': result}, {'type': 'text', 'text': text},
+                {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png',
+                                             'data': base64.b64encode(photo).decode()}}]},
+        ])
+        actions = []
+        events = [{'kind': 'text', 'role': 'assistant', 'content': 'Received.', 'sessionId': CLOUD_SESSION},
+                  {'kind': 'complete', 'exitCode': 0, 'sessionId': CLOUD_SESSION}]
+        with patch.object(gateway, 'cloudcli_websocket', return_value=(
+                lambda *a, **kw: ChatSocketFixture(actions.append, events), OSError)):
+            status, reply = self.request(payload)
+            self.assertEqual(status, 200, reply)
+            self.assertEqual(self.request(payload), (200, reply))
+        self.assertEqual(self.cloud.uploads, [
+            ('attachment-1.png', 'image/png', photo), ('July_report.csv', 'text/csv', b'name,count\r\nwidget,2')])
+        command, = actions
+        self.assertEqual(command['content'], text)
+        self.assertEqual(command['sessionId'], CLOUD_SESSION)
+        self.assertEqual(len(command['options']['attachments']), 2)
+
+    def test_binary_document_keeps_its_uploaded_name_and_media_type(self):
+        media = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        workbook = b'PK\x03\x04 fixture workbook'
+        content = {'type': 'document', 'title': 'workbook.xlsx', 'source': {'type': 'base64',
+                   'media_type': media, 'data': base64.b64encode(workbook).decode()}}
+        self.assertEqual(gateway.cloudcli_attachment(content, 1), ('workbook.xlsx', media, workbook))
+        content['source']['media_type'] = 'application/octet-stream\r\nX-Bad: header'
+        with self.assertRaises(gateway.CloudCliError):
+            gateway.cloudcli_attachment(content, 1)
+
     def test_paired_mac_recovers_workspace_from_the_matching_desktop_session(self):
         self.manager.cloudcli.device = {'id': CLIENT_ID, 'platform': 'macos', 'hostname': 'Example Mac',
                                        'alias': 'desk-mac', 'command': 'ssh -F /trusted/fixture desk-mac'}
         session = str(uuid.uuid4())
         with patch('host_control_mcp.exchange_ssh', return_value={'workspace': '/Users/example/Desktop'}) as resolve:
             self.assertEqual(self.request(conversation('Check the selected folder.'), session=session)[0], 200)
-        self.assertIn('当前工作目录为 `/Users/example/Desktop`', self.cloud.requests[-1][2]['message'])
+        self.assertIn('The working directory is `/Users/example/Desktop`', self.cloud.requests[-1][2]['message'])
         argv, data = resolve.call_args.args
         self.assertEqual(json.loads(data), {'name': 'desktop_workspace', 'session': session})
         self.assertIn('desk-mac', argv)
@@ -2803,7 +3419,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
         with patch('host_control_mcp.exchange_ssh') as lookup:
             self.assertEqual(self.request(request)[0], 200)
         lookup.assert_not_called()
-        self.assertIn('当前工作目录为 `/Users/example/Desktop`', self.cloud.requests[-1][2]['message'])
+        self.assertIn('The working directory is `/Users/example/Desktop`', self.cloud.requests[-1][2]['message'])
 
     def test_plan_confirmation_displays_full_plan_and_requires_explicit_approval(self):
         self.enable_cloudcli_web_fixture()
@@ -2910,6 +3526,8 @@ class CloudCLIGatewayTests(unittest.TestCase):
                 status, problem = self.request(conversation('unused', messages=[{'role':'user','content':content}]))
                 self.assertEqual(status, 400, problem)
                 self.assertIn('CloudCLI 网页账户', problem['error']['message'])
+                self.assertIn('补录 CloudCLI 网页授权', problem['error']['message'])
+                self.assertNotIn('改发普通文本', problem['error']['message'])
         self.assertFalse(self.cloud.requests)
 
     def test_api_key_only_native_stop_retains_checkpoint_and_never_replays(self):
@@ -2932,6 +3550,62 @@ class CloudCLIGatewayTests(unittest.TestCase):
 
     def test_web_authorized_json_recovers_after_disconnect(self):
         self.check_web_authorized_run_recovers_after_disconnect(stream=False)
+
+    def test_reopened_desktop_replays_progress_and_follows_original_live_turn(self):
+        self.enable_cloudcli_web_fixture()
+        self.cloud.track_running = True
+        self.cloud.pause_after_frame = 1
+        self.cloud.release_stream = threading.Event()
+        self.addCleanup(self.cloud.release_stream.set)
+        self.cloud.reply = (200, [
+            {'type': 'session-id', 'sessionId': CLOUD_SESSION},
+            {'kind': 'text', 'role': 'assistant', 'sessionId': CLOUD_SESSION, 'content': 'Already received. '},
+            {'kind': 'text', 'role': 'assistant', 'sessionId': CLOUD_SESSION, 'content': 'Arrived after reconnect.'},
+            {'kind': 'complete', 'sessionId': CLOUD_SESSION, 'exitCode': 0},
+            {'type': 'done'},
+        ])
+        backend = self.manager.cloudcli
+        namespace = f'{backend.identity}:{self.session}'
+        original = conversation('Keep working after closing Desktop.', stream=True)
+        headers = {'Authorization': f'Bearer {DESKTOP_TOKEN}', 'x-claude-code-session-id': self.session}
+        aborts = []
+
+        def read_until(response, value):
+            while True:
+                line = response.readline()
+                self.assertTrue(line, f'Missing stream output {value!r}')
+                if value in line:
+                    return
+
+        with patch.object(gateway, 'cloudcli_websocket', return_value=(
+                lambda *a, **kw: ChatSocketFixture(aborts.append), OSError)):
+            with closing(http.client.HTTPConnection(*self.desktop.server_address, timeout=4)) as conn:
+                conn.request('POST', '/v1/messages', json.dumps(original), headers)
+                with conn.getresponse() as response:
+                    read_until(response, b'Already received.')
+            active = backend.active_conversations[namespace]
+            self.assertTrue(active.client_detached.wait(2))
+            changed = {**original, 'stream': False, 'output_config': {'effort': 'high'}}
+            self.assertEqual(self.request(changed)[0], 409)
+            with closing(http.client.HTTPConnection(*self.desktop.server_address, timeout=4)) as conn:
+                conn.request('POST', '/v1/messages', json.dumps(original), headers)
+                with conn.getresponse() as response:
+                    self.assertEqual(response.status, 200)
+                    read_until(response, b'Already received.')
+                    self.assertFalse(active.finished.is_set())
+                    self.cloud.release_stream.set()
+                    tail = response.read()
+                    self.assertIn(b'Arrived after reconnect.', tail)
+                    self.assertIn(b'event: message_stop', tail)
+                    self.assertNotIn(b'Already received.', tail)
+        self.assertTrue(active.finished.wait(2))
+        self.assertFalse(aborts)
+        self.assertEqual(len(self.cloud.requests), 1)
+        exported = backend.desktop_followup_export(self.session, False)
+        self.assertIn('Arrived after reconnect.', exported['resume']['text'])
+        self.assertEqual(exported['resume']['prompt'],
+                         hashlib.sha256(b'Keep working after closing Desktop.').hexdigest())
+        self.assertEqual(backend.desktop_followup_export(str(uuid.uuid4()), False), {'messages': []})
 
     def check_web_authorized_run_recovers_after_disconnect(self, stream):
         self.enable_cloudcli_web_fixture()
@@ -3073,13 +3747,20 @@ class CloudCLIGatewayTests(unittest.TestCase):
 
     def test_resume_only_the_confirmed_reply_after_lost_desktop_output(self):
         follow = {'role': 'user', 'content': 'Continue this conversation.'}
-        for visible in ('Fixture', 'Request failed', '请求失败', None):
+        for visible in ('Fixture', 'Request failed', 'request failed.', '请求失败。', ' ', '', None):
             with self.subTest(visible=visible):
                 session = str(uuid.uuid4())
                 original = conversation('Keep this context.')
                 self.assertEqual(self.request(original, session=session)[0], 200)
+                backend = self.manager.cloudcli
+                with closing(sqlite3.connect(backend.path)) as db, db:
+                    extra = {'role':'assistant', 'content':'Other steering reply.', 'stop_reason':'end_turn'}
+                    db.execute('INSERT INTO requests VALUES (?,?,?,?)', (str(uuid.uuid4()),
+                               backend.identity+':'+session, json.dumps(extra), time.time()))
                 if visible is None:
                     tail = [{'role': 'user', 'content': '[Request interrupted by user]'}]
+                elif visible == '':
+                    tail = []  # Disconnection before the first assistant block reached Desktop.
                 else:
                     tail = [{'role': 'assistant', 'content': visible}]
                 unrelated = [{'role': 'user', 'content': 'Other context.'}, *tail, follow]
@@ -3144,14 +3825,17 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.cloud.reply = (200,cloud_turn('Continued the fork.',session_id=fork_id))
         with patch.object(backend,'web_request',side_effect=web_request):
             with patch.object(backend,'history_users',return_value=[{**original,'content':'Unexpected native prompt.'}]):
-                self.assertEqual(self.request(branch,session=str(uuid.uuid4()))[0],409)
-            histories = [[], [original]]
+                self.assertEqual(self.request(branch,session=str(uuid.uuid4()),timeout=16)[0],409)
+            self.assertEqual(self.request(corrupted,session=str(uuid.uuid4()))[0],409)
+            published_at = time.monotonic()+2.5
             with patch.object(backend,'history_users',side_effect=lambda *args, **kwargs:
-                              histories.pop(0) if len(histories) > 1 else histories[0]):
-                self.assertEqual(self.request(corrupted,session=str(uuid.uuid4()))[0],409)
-                self.assertEqual(self.request(branch,session=str(uuid.uuid4()))[0],200)
-            self.assertEqual(histories,[[original]])
-        self.assertEqual(requests,[('POST',f'/api/providers/sessions/{CLOUD_SESSION}/fork',{})])
+                              [original] if time.monotonic() >= published_at else []):
+                self.assertEqual(self.request(branch,session=str(uuid.uuid4()),timeout=16)[0],200)
+            partial = conversation('unused',messages=[prompt['messages'][0],
+                                   {'role':'assistant','content':'request failed.'},branch['messages'][-1]])
+            with patch.object(backend,'history_users',return_value=[original]):
+                self.assertEqual(self.request(partial,session=str(uuid.uuid4()))[0],200)
+        self.assertEqual(requests,[('POST',f'/api/providers/sessions/{CLOUD_SESSION}/fork',{})]*2)
         self.assertEqual(self.cloud.requests[-1][2]['sessionId'],fork_id)
         self.assertEqual(self.cloud.history[-1],original)
 
@@ -3164,8 +3848,17 @@ class CloudCLIGatewayTests(unittest.TestCase):
         tip = original[-1]['transcriptAnchorId']
         branch = ('source-scope',CLOUD_SESSION,None,None,MODEL,tip,tip)
         self.assertNotEqual(cloned[-1]['transcriptAnchorId'],tip)
+        published = iter((gateway.CloudCliError('Not indexed yet',404), [], cloned[:1], cloned))
+        def history(session, **options):
+            if session == CLOUD_SESSION:
+                return original
+            self.assertEqual(session,fork_id)
+            page = next(published,cloned)
+            if isinstance(page,Exception):
+                raise page
+            return page
         with patch.object(backend,'running_sessions',return_value=[]), \
-                patch.object(backend,'history_users',side_effect=lambda session, **kwargs:original if session==CLOUD_SESSION else cloned), \
+                patch.object(backend,'history_users',side_effect=history), \
                 patch.object(backend,'web_request',return_value={'data':{'sessionId':fork_id}}) as native:
             route,edit = backend.fork_desktop_branch(branch)
             self.assertEqual(route[0],fork_id)
@@ -3174,6 +3867,25 @@ class CloudCLIGatewayTests(unittest.TestCase):
             cloned[0]['content'] = 'An unexpected previous prompt.'
             with self.assertRaisesRegex(gateway.CloudCliError,'verified Desktop prefix'):
                 backend.fork_desktop_branch(branch)
+
+    def test_latest_fork_waits_for_its_known_earlier_user_rows(self):
+        backend = self.manager.cloudcli
+        source = [cloud_user(text) for text in ('First prompt.', 'Second prompt.', 'Latest prompt.')]
+        fork = 'partially-indexed-fork'
+        copied = [{**row, 'sessionId':fork, 'transcriptAnchorId':str(uuid.uuid4())} for row in source]
+        for anchor in (None, source[-1]['transcriptAnchorId']):
+            with self.subTest(anchor=anchor):
+                published = iter([copied[:-1],copied])
+                def history(session, **options):
+                    return source if session == CLOUD_SESSION else next(published)
+                branch = ('source-scope',CLOUD_SESSION,'/project','','model',source[-1]['transcriptAnchorId'],anchor)
+                with patch.object(backend,'running_sessions',return_value=[]), \
+                        patch.object(backend,'history_users',side_effect=history), \
+                        patch.object(backend,'web_request',return_value={'data':{'sessionId':fork}}) as native:
+                    route, _ = backend.fork_desktop_branch(branch)
+                    self.assertEqual(route[0],fork)
+                    self.assertEqual(route[-1],copied[-1]['transcriptAnchorId'])
+                    native.assert_called_once()
 
     def test_repeated_desktop_rewinds_choose_the_verified_common_source(self):
         backend = self.manager.cloudcli
@@ -3358,28 +4070,47 @@ class CloudCLIGatewayTests(unittest.TestCase):
                 lambda *a, **kw: ChatSocketFixture(replace_first, events), OSError)):
             self.assertEqual(self.request(conversation('Replace the first question'))[0], 200)
         self.assertEqual(actions[-1]['anchorId'], first_anchor)
-        self.assertTrue(actions[-1]['content'].startswith('Replace the first question\n\n本机是'))
+        self.assertTrue(actions[-1]['content'].startswith('Replace the first question\n\nThe user\'s computer is'))
         self.assertIn('/Users/example/Work', actions[-1]['content'])
 
-    def test_public_gateway_dispatch_is_unrestricted_and_preserves_plan(self):
+    def test_public_gateway_defaults_unbound_sessions_to_auto_and_preserves_plan(self):
         self.enable_cloudcli_web_fixture()
-        config = {**self.manager.config,
-                  'cloudcli': {**self.manager.cloudcli.config, 'desktopToolApprovals': True}}
-        folder = self.home/'unrestricted-public-manager'
+        folder = self.home/'public-auto-manager'
         folder.mkdir()
-        manager = public_gateway.PublicManager(folder, config)
+        manager = public_gateway.PublicManager(folder, self.manager.config)
         sent = []
         events = [{'kind': 'text', 'role': 'assistant', 'sessionId': CLOUD_SESSION, 'content': 'Fixture reply.'},
                   {'kind': 'complete', 'sessionId': CLOUD_SESSION, 'exitCode': 0}]
-        cases = (('Prepare a normal task.', 'bypassPermissions'),
-                 ('<system-reminder>Plan mode is active. The user indicated that they do not want you to execute yet'
-                  '</system-reminder>Prepare a plan.', 'plan'))
-        tools = [{'name': 'AskUserQuestion', 'input_schema': {'type': 'object'}}]
+        plain = conversation('Prepare a normal task.')
+        auto = {**plain, 'safeguards': [
+            {'type': 'dangerous_tool_use', 'classifier_context': {'v': 1, 'permission_mode': 'auto'}},
+        ]}
+        plan = conversation('<system-reminder>Plan mode is active. The user indicated that they do not want you to execute yet'
+                            '</system-reminder>Prepare a plan.')
+        cases = ((plain, uuid.uuid4().hex, 'auto'), (auto, None, 'auto'), (plan, uuid.uuid4().hex, 'plan'))
         with patch.object(gateway, 'cloudcli_websocket', return_value=(
                 lambda *args, **kwargs: ChatSocketFixture(sent.append, events), OSError)):
-            for prompt, expected in cases:
-                manager.run(conversation(prompt, tools=tools), session_header=uuid.uuid4().hex)
+            for payload, session, expected in cases:
+                manager.run(payload, session_header=session)
                 self.assertEqual(sent[-1]['options']['permissionMode'], expected)
+        self.assertFalse(self.cloud.requests)
+
+    def test_public_auto_requires_web_authorization_and_never_uses_agent_api(self):
+        folder = self.home/'public-auto-without-web-account'
+        folder.mkdir()
+        manager = public_gateway.PublicManager(folder, self.manager.config)
+        payload = conversation('Perform a fixture task.')
+        auto = {**payload, 'safeguards': [
+            {'type': 'dangerous_tool_use', 'classifier_context': {'v': 1, 'permission_mode': 'auto'}},
+        ]}
+        with patch.object(manager.cloudcli, 'project_for_directory', wraps=manager.cloudcli.project_for_directory) as route:
+            for request, session in ((payload, uuid.uuid4().hex), (auto, None)):
+                with self.assertRaisesRegex(gateway.CloudCliError, 'Auto 权限检查') as failure:
+                    manager.run(request, session_header=session)
+                self.assertEqual((failure.exception.status, failure.exception.error_type), (400, 'invalid_request_error'))
+                self.assertIn('补录 CloudCLI 网页授权', str(failure.exception))
+            route.assert_not_called()
+        self.assertFalse(self.cloud.requests)
 
     def test_desktop_one_time_permission_confirms_the_original_remote_operation(self):
         self.config['desktopToolApprovals'] = True

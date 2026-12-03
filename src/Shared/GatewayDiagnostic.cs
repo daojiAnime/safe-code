@@ -59,25 +59,38 @@ internal sealed class GatewayDiagnostic
         }
     }
 
-    internal async Task<bool> IsUnsupportedTokenCountAsync(HttpResponseMessage response, CancellationToken cancellation)
+    internal void LocalDeviceRejection()
     {
-        if (!Equals(fields["endpoint"], "count_tokens") || response.StatusCode != System.Net.HttpStatusCode.NotFound ||
-            response.Content.Headers.ContentType?.MediaType != "application/json" ||
-            response.Content.Headers.ContentLength is not (> 0 and <= 512))
-            return false;
+        fields["stage"] = "local_device_check";
+        fields["httpStatus"] = 503;
+    }
 
-        // HttpContent buffers this short response so the relay can forward the original bytes.
+    internal async Task<bool> IsFailureAsync(HttpResponseMessage response, CancellationToken cancellation)
+    {
+        if (response.IsSuccessStatusCode) return false;
+        bool countProbe = response.StatusCode == System.Net.HttpStatusCode.NotFound && Equals(fields["endpoint"], "count_tokens");
+        bool deviceCheck = response.StatusCode == System.Net.HttpStatusCode.ServiceUnavailable &&
+            fields.TryGetValue("stage", out var stage) && Equals(stage, "device_check");
+        if ((!countProbe && !deviceCheck) || response.Content.Headers.ContentType?.MediaType != "application/json" ||
+            response.Content.Headers.ContentLength is not long length || length < 1 || length > (countProbe ? 512 : MaxFrame))
+            return true;
+
+        // Buffer only a short JSON rejection. The relay still forwards its original bytes.
         var body = await response.Content.ReadAsByteArrayAsync(cancellation);
         try
         {
             using var document = JsonDocument.Parse(body);
             var root = document.RootElement;
-            return root.ValueKind == JsonValueKind.Object && root.TryGetProperty("error", out var error) &&
-                error.ValueKind == JsonValueKind.Object && error.TryGetProperty("type", out var type) &&
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("error", out var error) ||
+                error.ValueKind != JsonValueKind.Object) return true;
+            if (deviceCheck && error.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.String &&
+                code.GetString() is string reason && reason is "device_offline" or "device_service_unavailable" or "device_state_unavailable")
+                fields["deviceReason"] = reason;
+            return !(countProbe && error.TryGetProperty("type", out var type) &&
                 type.ValueKind == JsonValueKind.String && type.ValueEquals("not_found_error") && error.TryGetProperty("message", out var message) &&
-                message.ValueKind == JsonValueKind.String && message.ValueEquals("Token counting is unavailable on this CLI bridge");
+                message.ValueKind == JsonValueKind.String && message.ValueEquals("Token counting is unavailable on this CLI bridge"));
         }
-        catch (JsonException) { return false; }
+        catch (Exception error) when (error is JsonException or InvalidOperationException) { return true; }
     }
 
     internal void ObserveSse(ReadOnlySpan<byte> buffer)

@@ -40,6 +40,10 @@ public sealed class MainWindow : Window
     private (SshSession Session,int Generation,bool Enabled,string Outcome)? gatewayObservation;
     private bool closingApproved;
     private bool exitRequested,exitInProgress;
+    private WindowState mainWindowState = WindowState.Normal;
+    private (string Layout, bool Wide)? deferredLayout;
+    private const string MainPageUrl = "https://safe-code.local/web/index.html";
+    private readonly MainPageRecovery mainPageRecovery = new();
     private MountTray? mountTray;
     private DesktopKeyAccess? keyAccess;
     private DesktopKeyAccess.DeviceSetup? pendingKeyDevice;
@@ -54,6 +58,60 @@ public sealed class MainWindow : Window
     private bool IsAcceptance=>arguments.Length>=3&&(arguments[0]=="--acceptance"||arguments[0]=="--services-acceptance"||arguments[0]=="--connection-acceptance"||arguments[0]=="--maintenance-acceptance"||arguments[0]=="--ip-acceptance"||arguments[0]=="--updates-acceptance");
     private bool CanReportDiagnostics=>!IsAcceptance;
     private readonly string dataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SafeCode");
+    private string? pendingTrialCode;
+    internal void ReceiveWebsiteTrial(string code)
+    {
+        if (!WebsiteTrialPipe.Valid(code)) return;
+        pendingTrialCode = code;
+        ShowMainWindow();
+        _ = PresentWebsiteTrialAsync();
+    }
+
+    private async Task PresentWebsiteTrialAsync()
+    {
+        var page = browser.CoreWebView2;
+        if (pendingTrialCode == null || page?.Source != "https://safe-code.local/web/index.html") return;
+        var code = pendingTrialCode;
+        try
+        {
+            if (await page.ExecuteScriptAsync("typeof window.safeCodeWebsiteTrial === 'function'") != "true") return;
+            if (pendingTrialCode != code) return;
+            pendingTrialCode = null;
+            await page.ExecuteScriptAsync("void window.safeCodeWebsiteTrial(" + JsonSerializer.Serialize(code) + ")");
+        }
+        catch (InvalidOperationException) { pendingTrialCode ??= code; }
+    }
+
+    private void ResizeForScreen(string layout, bool wide)
+    {
+        if (WindowState != WindowState.Normal) { deferredLayout = (layout, wide); return; }
+        deferredLayout = null;
+        var (width, height) = layout switch
+        {
+            "connecting" => (535, 106),
+            "failed" => (535, 173),
+            "identity" => (520, 390),
+            "api" => (660, 495),
+            _ => wide ? (820, 700) : (360, 536)
+        };
+        var handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+        var area = System.Windows.Forms.Screen.FromHandle(handle).WorkingArea;
+        var dpi = VisualTreeHelper.GetDpi(this);
+        var origin = PointToScreen(new System.Windows.Point());
+        double w = Math.Min(width, area.Width / dpi.DpiScaleX);
+        double h = Math.Min(height, area.Height / dpi.DpiScaleY);
+        // Keep the centre on the same monitor, including monitors left of the primary display.
+        double x = Math.Clamp(origin.X + (ActualWidth - w) * dpi.DpiScaleX / 2,
+            area.Left, Math.Max(area.Left, area.Right - w * dpi.DpiScaleX));
+        double y = Math.Clamp(origin.Y + (ActualHeight - h) * dpi.DpiScaleY / 2,
+            area.Top, Math.Max(area.Top, area.Bottom - h * dpi.DpiScaleY));
+        MinHeight = Math.Min(h, layout is "connecting" or "failed" or "identity" ? height : 495);
+        Left += (x - origin.X) / dpi.DpiScaleX;
+        Top += (y - origin.Y) / dpi.DpiScaleY;
+        Width = w;
+        Height = h;
+    }
+
     public MainWindow(string[] arguments)
     {
         this.arguments=arguments;
@@ -107,10 +165,16 @@ public sealed class MainWindow : Window
         }
         SystemEvents.PowerModeChanged+=PowerChanged;
         Closed+=(_,_)=>SystemEvents.PowerModeChanged-=PowerChanged;
-        Loaded += async (_, _) => await InitializeAsync();
+        Loaded += LoadMainPage;
+        StateChanged += (_, _) =>
+        {
+            if (WindowState == WindowState.Normal && deferredLayout is {} next)
+                Dispatcher.BeginInvoke(() => ResizeForScreen(next.Layout, next.Wide));
+        };
         if(!IsAcceptance)
         {
-            keyAccess=new DesktopKeyAccess(dataDirectory,LocalSecrets.Protect,LocalSecrets.Unprotect,diagnostics:CanReportDiagnostics?services:null,openBash:OpenBashDetailAsync);
+            keyAccess=new DesktopKeyAccess(dataDirectory,LocalSecrets.Protect,LocalSecrets.Unprotect,diagnostics:CanReportDiagnostics?services:null, authorizePolicy:WindowsPolicyConsent.Apply);
+            Activated+=(_,_)=>keyAccess?.WakeHistory();
             claudeBridge=new ClaudeCodexBridge(dataDirectory);
             integrationTimer.Tick+=async(_,_)=>
             {
@@ -123,13 +187,17 @@ public sealed class MainWindow : Window
             integrationTimer.Start();
             mountTray=new MountTray(this,()=>session?.GetMountStatus()??new(0,"idle","未挂载目录",0,0,0,0,0),ShowMainWindow,ReconnectMountsFromTrayAsync,()=>{exitRequested=true;Close();},PublishMountStatus,TrayStatus,()=>KeyAccess.ListKeysAsync(lifetime.Token),
                 async id=>await KeyAccess.SavedBalanceAsync(id,lifetime.Token),dataDirectory);
-            StateChanged+=(_,_)=>{if(WindowState==WindowState.Minimized){ShowInTaskbar=false;Hide();}};
+            StateChanged += (_, _) =>
+            {
+                if (WindowState == WindowState.Minimized) HideMainWindow();
+                else mainWindowState = WindowState;
+            };
         }
         Closing += async (_, e) =>
         {
             if(!closingApproved&&(exitInProgress||installingUpdate)){e.Cancel=true;return;}
             if(!closingApproved&&!IsAcceptance&&!exitRequested&&(session?.HasMounts==true||hostControl?.Enabled==true||claudeBridge?.Running==true||keyAccess?.Running==true||deploying))
-            {e.Cancel=true;ShowInTaskbar=false;Hide();mountTray?.NotifyHidden();return;}
+            {e.Cancel=true;HideMainWindow();mountTray?.NotifyHidden();return;}
             if(!closingApproved&&(connectionPending||deploying||maintenanceOperations>0||gatewayWindow?.Busy==true))
             {e.Cancel=true;exitRequested=false;ShowMainWindow();MessageBox.Show(this,"任务正在执行，请等待完成后退出。","Safe Code");return;}
             if(!closingApproved)
@@ -166,7 +234,80 @@ public sealed class MainWindow : Window
             claudeBridge?.Dispose();hostControl?.Dispose();mountTray?.Dispose();integrationTimer.Stop();logTimer.Stop();lifetime.Cancel();services.Dispose();clients.Dispose();session?.Dispose();browser.Dispose();
         };
     }
-    private void ShowMainWindow(){ShowInTaskbar=true;Show();WindowState=WindowState.Normal;Activate();}
+    private async void LoadMainPage(object sender, RoutedEventArgs e)
+    {
+        Loaded -= LoadMainPage;
+        await InitializeAsync();
+    }
+
+    private void HideMainWindow()
+    {
+        // Hide the WebView before its host so it can be shown again in a laid-out window.
+        browser.Visibility = Visibility.Hidden;
+        Hide();
+        ShowInTaskbar = false;
+    }
+
+    internal bool ActivateFromLaunch(string? code)
+    {
+        if (exitInProgress || closingApproved || lifetime.IsCancellationRequested) return false;
+        if (code == null) ShowMainWindow();
+        else ReceiveWebsiteTrial(code);
+        return true;
+    }
+
+    private void ShowMainWindow()
+    {
+        var restoredState = mainWindowState;
+        mainPageRecovery.WindowShown();
+        ShowInTaskbar = true;
+        Show();
+        WindowState = restoredState;
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            if (!IsVisible || lifetime.IsCancellationRequested) return;
+            var handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+            // A re-shown WPF window can still have the native minimized state.
+            if (IsIconic(handle))
+                ShowWindow(handle, restoredState == WindowState.Maximized ? ShowMaximized : RestoreWindow);
+            Activate();
+            browser.Visibility = Visibility.Visible;
+            RecoverMainPage();
+        }, System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
+    private void ScheduleMainPageRecovery(string detail)
+    {
+        RecordMainPageFailure(detail);
+        mainPageRecovery.Failed();
+        _ = Dispatcher.InvokeAsync(RecoverMainPage, System.Windows.Threading.DispatcherPriority.Background);
+    }
+
+    private void RecoverMainPage()
+    {
+        if (lifetime.IsCancellationRequested || browser.CoreWebView2 is not { } view) return;
+        switch (mainPageRecovery.Next(IsVisible && WindowState != WindowState.Minimized))
+        {
+            case MainPageAction.Reload:
+                try { view.Navigate(MainPageUrl); }
+                catch (COMException error) { ScheduleMainPageRecovery($"Navigate: {error.HResult:X8}"); }
+                break;
+            case MainPageAction.ShowError:
+                MessageBox.Show(this, "主界面重新加载失败。请从托盘重新打开主窗口再试一次。", "Safe Code", MessageBoxButton.OK, MessageBoxImage.Warning);
+                break;
+        }
+    }
+
+    private void RecordMainPageFailure(string detail)
+    {
+        try
+        {
+            File.WriteAllText(Path.Combine(dataDirectory, "last-error.txt"),
+                $"{DateTimeOffset.Now:O} Safe Code main WebView: {detail}");
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
     private async Task ReconnectMountsFromTrayAsync()
     {
         if(exitInProgress||session is not {HasMounts:true} target)return;
@@ -257,19 +398,35 @@ public sealed class MainWindow : Window
             browser.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
             browser.CoreWebView2.Settings.IsStatusBarEnabled = false;
             browser.CoreWebView2.Settings.AreDevToolsEnabled = false;
+            ulong mainNavigation = 0;
             browser.CoreWebView2.NavigationStarting += (_, e) =>
             {
-                if (e.Uri.StartsWith("https://safe-code.local/", StringComparison.Ordinal)) return;
+                if (e.Uri.StartsWith("https://safe-code.local/", StringComparison.Ordinal)) { mainNavigation = e.NavigationId; return; }
                 e.Cancel = true;
                 if (Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri) && (uri.Scheme == "https" || uri.Scheme == "http")) WindowsClients.OpenUrl(e.Uri);
             };
             browser.CoreWebView2.NewWindowRequested += (_, e) => { e.Handled = true; try { WindowsClients.OpenUrl(e.Uri); } catch { } };
             browser.CoreWebView2.WebMessageReceived += OnMessage;
+            browser.CoreWebView2.ProcessFailed += (_, e) =>
+            {
+                var detail = $"ProcessFailed: {e.ProcessFailedKind}, {e.Reason}, {e.ExitCode}";
+                if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited)
+                    ScheduleMainPageRecovery(detail);
+                else RecordMainPageFailure(detail);
+            };
             browser.CoreWebView2.NavigationCompleted += async (_, e) =>
             {
+                if (e.NavigationId != mainNavigation || e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
+                if (!e.IsSuccess || e.HttpStatusCode >= 400)
+                {
+                    ScheduleMainPageRecovery($"NavigationCompleted: {e.WebErrorStatus}, HTTP {e.HttpStatusCode}");
+                    return;
+                }
+                mainPageRecovery.Loaded();
+                await PresentWebsiteTrialAsync();
                 if(e.IsSuccess&&IsAcceptance){if(arguments[0]=="--updates-acceptance")await browser.CoreWebView2.ExecuteScriptAsync("window.safeCodeRunUpdateAcceptance()");else if(arguments[0]=="--ip-acceptance"){using var cfg=JsonDocument.Parse(File.ReadAllText(arguments[1]));await browser.CoreWebView2.ExecuteScriptAsync("window.safeCodeRunIpAcceptance("+cfg.RootElement.GetRawText()+")");}else if(arguments[0]=="--maintenance-acceptance")await browser.CoreWebView2.ExecuteScriptAsync("window.safeCodeRunMaintenanceAcceptance()");else if(arguments[0]=="--connection-acceptance"){using var cfg=JsonDocument.Parse(File.ReadAllText(arguments[1]));await browser.CoreWebView2.ExecuteScriptAsync("window.safeCodeRunConnectionAcceptance("+cfg.RootElement.GetRawText()+")");}else if(arguments[0]=="--services-acceptance")await browser.CoreWebView2.ExecuteScriptAsync("window.safeCodeRunServicesAcceptance()");else await RunAcceptanceAsync(arguments[1],arguments[2]);}
             };
-            browser.Source = new Uri("https://safe-code.local/web/index.html");
+            browser.Source = new Uri(MainPageUrl);
         }
         catch (Exception error)
         {
@@ -316,14 +473,7 @@ public sealed class MainWindow : Window
         }
     }
     private DesktopKeyAccess KeyAccess => keyAccess??=new DesktopKeyAccess(dataDirectory,LocalSecrets.Protect,
-        LocalSecrets.Unprotect,diagnostics:CanReportDiagnostics?services:null,openBash:OpenBashDetailAsync);
-
-    private Task OpenBashDetailAsync(string session,string call) => Dispatcher.InvokeAsync(async () =>
-    {
-        ShowMainWindow();
-        if(browser.CoreWebView2!=null)
-            await browser.CoreWebView2.ExecuteScriptAsync("window.safeCodeBashDetail?.("+JsonSerializer.Serialize(session)+","+JsonSerializer.Serialize(call)+")");
-    }).Task.Unwrap();
+        LocalSecrets.Unprotect,diagnostics:CanReportDiagnostics?services:null, authorizePolicy:WindowsPolicyConsent.Apply);
 
     private async Task<object> AuthorizeKeyDeviceAsync(CancellationToken ct)
     {
@@ -356,7 +506,7 @@ public sealed class MainWindow : Window
             await tunnel.VerifyAsync(ssh,ct);
             var activeTunnel=tunnel;
             var path=new DesktopKeyAccess.DevicePath(()=>activeTunnel.ConnectionProblem(control.Enabled),
-                (force,token)=>activeTunnel.CheckReturnAsync(force,control.Enabled,token),()=>activeTunnel.Generation);
+                (force,token)=>activeTunnel.CheckReturnAsync(force,control.Enabled,token));
             var result=await KeyAccess.EnableAsync("",ct,setup.Replace,setup.UseSaved,setup,device,devicePath:path);
             keyDeviceTunnel=tunnel;
             tunnel=null;
@@ -407,7 +557,7 @@ public sealed class MainWindow : Window
                 binding.GetProperty("deviceProof").GetString()!,binding.GetProperty("alias").GetString()!,0,"");
             var result=await KeyAccess.EnableAsync("",ct,setup.Replace,setup.UseSaved,setup,device,hostReady:HostReady,
                 devicePath:new(()=>HostReady()?null:target.HostControlStatus.State=="connected"?"本次授权的 SSH 会话已断开，请重新启用接入。":target.HostControlStatus.Message,
-                    (force,token)=>target.MaintainHostControlForChatAsync(token,force),()=>target.HostNetworkGeneration));
+                    (force,token)=>target.MaintainHostControlForChatAsync(token,force)));
             if(startedHere)keyStartedHost=target;
             pendingKeyDevice=null;
             return result;
@@ -457,8 +607,12 @@ public sealed class MainWindow : Window
             case "desktopKey.status":
                 return await KeyAccess.RestoreAsync(lifetime.Token,
                     interactive:args.TryGetProperty("interactive",out var interactive)&&interactive.ValueKind==JsonValueKind.True);
-            case "desktopKey.bashHistory": return await KeyAccess.BashHistoryAsync(Read("session"),lifetime.Token);
+            case "desktopKey.legacySessions": return await KeyAccess.LegacyHistoryAsync(null, [], lifetime.Token);
+            case "desktopKey.restoreLegacySessions":
+                return await KeyAccess.LegacyHistoryAsync(Read("context"), args.GetProperty("ids").Deserialize<string[]>() ?? [], lifetime.Token);
             case "desktopKey.list": return await KeyAccess.ListKeysAsync(lifetime.Token);
+            case "desktopKey.websiteTrial":
+                return await KeyAccess.ImportWebsiteTrialAsync(Read("code"),lifetime.Token);
             case "desktopKey.save":
                 await KeyAccess.SaveKeyAsync(Read("key"),Read("name"),lifetime.Token);
                 return true;
@@ -519,7 +673,10 @@ public sealed class MainWindow : Window
                 if(deploying||gatewayWindow?.Busy==true)throw new InvalidOperationException("请等待当前操作完成。");
                 var repairSession=RequireGatewaySession();
                 deploying=true;activeStep="gateway_repair";
-                try{return await repairSession.RepairPublicGatewayAsync(
+                try{
+                    if(args.TryGetProperty("cleanup",out var cleanup) && cleanup.ValueKind==JsonValueKind.True)
+                        return await repairSession.CleanupPublicGatewayAsync(lifetime.Token);
+                    return await repairSession.RepairPublicGatewayAsync(
                     args.TryGetProperty("reinstallCloudCLI",out var reinstallCloud) && reinstallCloud.ValueKind==JsonValueKind.True,lifetime.Token);}
                 finally{deploying=false;activeStep="";}
             case "safeCodeApi.enablePublic":
@@ -579,14 +736,14 @@ public sealed class MainWindow : Window
                 gatewayWindow?.Close();
                 connecting?.Cancel();pendingHostTrust=null;clients.Dispose();session?.Dispose();session=null;return true;
             case "window.resize":
-                var api = Read("layout") == "api";
-                MinHeight = api ? 495 : 500;
-                Width = api ? 660 : args.GetProperty("wide").GetBoolean() ? 740 : 360;
-                Height = api ? 495 : args.GetProperty("wide").GetBoolean() ? 634 : 536;
-                Left = Math.Max(0, (SystemParameters.WorkArea.Width - Width) / 2); Top = Math.Max(0, (SystemParameters.WorkArea.Height - Height) / 2); return true;
+                ResizeForScreen(Read("layout"), args.GetProperty("wide").GetBoolean());
+                return true;
             case "window.drag":
                 ReleaseCapture(); SendMessage(new System.Windows.Interop.WindowInteropHelper(this).Handle, 0xA1, (IntPtr)2, IntPtr.Zero); return true;
-            case "window.minimize": WindowState = WindowState.Minimized; return true;
+            case "window.minimize":
+                if (IsAcceptance) WindowState = WindowState.Minimized;
+                else HideMainWindow();
+                return true;
             case "window.maximize": WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized; return true;
             case "window.close": Close(); return true;
             case "copy": Clipboard.SetText(Read("text")); return true;
@@ -611,6 +768,7 @@ public sealed class MainWindow : Window
                 return remembered!=null&&(claudeBridge?.Preference.Matches(remembered)==true||SshSession.CanResumePublicGateway(dataDirectory,remembered))?remembered:null;
             case "login.restoreAvailable": return LocalSecrets.HasSavedLogin;
             case "login.load": case "login.restoreSaved": return LocalSecrets.Load();
+            case "login.servers": return LocalSecrets.Login.List();
             case "connection.info": return session==null?null:new{host=session.Host,port=session.Port,username=session.LoginUsername};
             case "connection.reauthenticate":
                 if(deploying||connectionPending||maintenanceOperations>1)throw new InvalidOperationException("请等待当前操作完成后更新登录密码。");
@@ -627,7 +785,7 @@ public sealed class MainWindow : Window
             case "pickFolder": var dialog = new OpenFolderDialog { Title = "选择要挂载到 VPS 的本地目录", InitialDirectory=Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments) }; return dialog.ShowDialog(this) == true ? dialog.FolderName : null;
             case "acceptance.capture":
                 if(!IsAcceptance)throw new InvalidOperationException("未启用验收模式。");
-                string tag=Read("tag");if(tag!="login"&&tag!="notice"&&tag!="deployment"&&tag!="mount"&&tag!="custom"&&tag!="services"&&tag!="loading"&&tag!="error"&&tag!="advanced"&&tag!="trust"&&tag!="resolution"&&tag!="draft"&&tag!="install"&&tag!="folder"&&tag!="maintenance"&&tag!="ip"&&tag!="update")throw new ArgumentException("截图标识无效。");
+                string tag=Read("tag");if(tag!="login"&&tag!="notice"&&tag!="deployment"&&tag!="mount"&&tag!="custom"&&tag!="services"&&tag!="loading"&&tag!="error"&&tag!="advanced"&&tag!="trust"&&tag!="resolution"&&tag!="draft"&&tag!="install"&&tag!="folder"&&tag!="maintenance"&&tag!="ip"&&tag!="update"&&tag!="switch")throw new ArgumentException("截图标识无效。");
                 await Task.Delay(200);using(var image=File.Create(arguments[2]+"."+tag+".png"))await browser.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,image);return true;
             case "acceptance.window-sizes":
                 if(!IsAcceptance)throw new InvalidOperationException("未启用验收模式。");
@@ -653,6 +811,9 @@ public sealed class MainWindow : Window
                 _ = Dispatcher.BeginInvoke(() => Close()); return true;
             case "connection.cancel": connecting?.Cancel();pendingHostTrust=null;return true;
             case "connection.disconnect":
+                if (args.TryGetProperty("switching", out var switching) && switching.ValueKind == JsonValueKind.True &&
+                    (session?.HasMounts == true || hostControl?.Enabled == true || claudeBridge?.Running == true))
+                    throw new InvalidOperationException("请先停用本机控制和正在运行的本机通道，并安全卸载目录，再切换服务器。");
                 if(connectionPending||deploying||maintenanceOperations>0||gatewayWindow?.Busy==true)
                     throw new InvalidOperationException("请等待当前操作完成后再退出登录。");
                 exitInProgress=true;
@@ -680,11 +841,16 @@ public sealed class MainWindow : Window
                 if(connectionPending)throw new InvalidOperationException("连接正在处理中，请稍候。");
                 if(gatewayWindow?.Busy==true)throw new InvalidOperationException("请等待当前密钥操作完成。");
                 gatewayWindow?.Close();
-                connectionPending=true;try{connecting?.Dispose();connecting=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);connecting.CancelAfter(TimeSpan.FromSeconds(90));
+                connectionPending=true;try{connecting?.Dispose();connecting=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                 session?.Dispose(); session = new SshSession(dataDirectory);
                 session.Log += text => {if(IsAcceptance)File.AppendAllText(arguments[2]+".stage.log","SSH "+text+"\n");QueueLog(activeStep,text);};
                 session.DirectoryLog+=text=>QueueLog("folder",text);
-                var settings = new ConnectionSettings(Read("host"), Read("username"), Read("password"), args.TryGetProperty("port", out var port) ? port.GetInt32() : 22);
+                    var loginHost = Read("host");
+                    var loginUser = Read("username");
+                    int sshPort = args.TryGetProperty("port", out var port) ? port.GetInt32() : 22;
+                    var settings = args.TryGetProperty("savedProfile", out var savedProfile) && savedProfile.ValueKind == JsonValueKind.True
+                        ? LocalSecrets.Login.Find(loginHost, loginUser, sshPort)
+                        : new ConnectionSettings(loginHost, loginUser, Read("password"), sshPort);
                     var current=session;var server=await Task.Run(()=>current.ConnectAsync(settings,host=>acceptanceFingerprint!=null&&acceptanceFingerprint==host.Fingerprint,connecting.Token),connecting.Token);
                     pendingHostTrust=null;
                     var gatewayWarnings=new List<string>();
@@ -699,10 +865,15 @@ public sealed class MainWindow : Window
                         try
                         {
                             if(claudeBridge?.Preference is {} bridgePreference&&bridgePreference.Matches(current))
-                                try{await RunWithDiagnosticAsync("codex_bridge_restore",()=>claudeBridge.StartAsync(current,bridgePreference.LocalPort,bridgePreference.Model,bridgePreference.Writable,connecting.Token),background:true);}catch(Exception error){gatewayWarnings.Add("Codex 网关恢复失败："+error.Message);}
+                            {
+                                using var restoreDeadline = CancellationTokenSource.CreateLinkedTokenSource(connecting.Token);
+                                restoreDeadline.CancelAfter(TimeSpan.FromSeconds(90));
+                                try{await RunWithDiagnosticAsync("codex_bridge_restore",()=>claudeBridge.StartAsync(current,bridgePreference.LocalPort,bridgePreference.Model,bridgePreference.Writable,restoreDeadline.Token),background:true);}catch(Exception error){gatewayWarnings.Add("Codex 网关恢复失败："+error.Message);}
+                            }
                         }
                         finally{deploying=false;}
                     }
+                    connecting.Token.ThrowIfCancellationRequested();
                     return new{ready=true,server,gatewayWarnings};
                 }catch(HostTrustRequiredException error){string token=Guid.NewGuid().ToString("N");pendingHostTrust=(token,error.Key);return new{requiresTrust=true,token,key=error.Key};}
                 catch(Exception error){
@@ -756,11 +927,15 @@ public sealed class MainWindow : Window
             case "cloud.install":
                 if(deploying)throw new InvalidOperationException("已有任务正在执行，请等待完成。");deploying=true;activeStep="cloud";
                 try{return await Task.Run(()=>RequireSession().RequestAsync<ServerInfo>("cloud",null,lifetime.Token));}finally{deploying=false;activeStep="";}
+            case "cloud.login":
+                return await RequireSession().ReadCloudCliLoginAsync(lifetime.Token);
             case "cloud.open":
-                if (RequireSession().Server?.CloudReady != true) throw new InvalidOperationException("请先安装 CloudCLI。");
+                var cloudSession = RequireSession();
+                if (cloudSession.Server?.CloudReady != true) throw new InvalidOperationException("请先安装 CloudCLI。");
                 if(deploying)throw new InvalidOperationException("请等待当前部署完成后打开 CloudCLI。");
-                await RequireSession().RequestAsync<ServerInfo>("cloud_setup",null,lifetime.Token);
-                uint cloudPort = await RequireSession().ForwardAsync(3001, lifetime.Token); WindowsClients.OpenUrl("http://127.0.0.1:" + cloudPort); return true;
+                await cloudSession.RequestAsync<ServerInfo>("cloud_setup",null,lifetime.Token);
+                uint cloudPort = await cloudSession.ForwardCloudCliAsync(lifetime.Token);
+                WindowsClients.OpenUrl("http://127.0.0.1:" + cloudPort); return true;
             case "cloud.expose":
                 if (RequireSession().Server?.CloudReady != true) throw new InvalidOperationException("请先安装 CloudCLI。");
                 if (deploying) throw new InvalidOperationException("已有任务正在执行，请等待完成。");
@@ -786,7 +961,7 @@ public sealed class MainWindow : Window
                 try
                 {
                     var changed=await RequireSession().ApplyIpPolicyAsync(JsonSerializer.Deserialize<IpPolicySettings>(args,JsonDefaults.Options)??throw new ArgumentException("缺少 IP 设置。"),lifetime.Token);
-                    try{var saved=LocalSecrets.Load();if(saved!=null)LocalSecrets.Save(saved with{Host=RequireSession().Host,Port=RequireSession().Port});}catch(Exception){QueueLog(activeStep,"服务器设置已保存；本机连接记忆未能更新，下次请填写新入口。");}
+                    try{var saved=LocalSecrets.Load();if(saved!=null)LocalSecrets.Login.Save(saved with{Host=RequireSession().Host,Port=RequireSession().Port}, saved);}catch(Exception){QueueLog(activeStep,"服务器设置已保存；本机连接记忆未能更新，下次请填写新入口。");}
                     return changed;
                 }
                 finally{deploying=false;activeStep="";}
@@ -827,17 +1002,12 @@ public sealed class MainWindow : Window
     }
     private SshSession RequireGatewaySession() => !connectionPending && session?.Server != null
         ? session : throw new InvalidOperationException("请先连接服务器。");
-    private SshSession RequireSession() => !connectionPending&&session?.IsConnected == true&&session.Server!=null ? session : throw new InvalidOperationException("SSH 连接已断开，请重新连接。");
+    private SshSession RequireSession() => !connectionPending&&session?.IsConnected == true&&session.Server!=null ? session : throw new SshSessionUnavailableException("SSH 连接已断开，请重新连接。");
     private async Task RespondAsync(string id, object? result, string? error)
     {
         if (lifetime.IsCancellationRequested || browser.CoreWebView2 == null) return;
         string json = JsonSerializer.Serialize(new { id, result, error }, JsonDefaults.Options);
         await browser.CoreWebView2.ExecuteScriptAsync("window.safeCodeNativeResponse(" + json + ")");
-    }
-    private async Task SendLogAsync(string step, string line)
-    {
-        if(lifetime.IsCancellationRequested||browser.CoreWebView2==null)return;
-        try{await browser.CoreWebView2.ExecuteScriptAsync("window.safeCodeNativeLog?.("+JsonSerializer.Serialize(step)+","+JsonSerializer.Serialize(line)+")");}catch{}
     }
     private async Task RunAcceptanceAsync(string configPath, string output)
     {
@@ -852,6 +1022,10 @@ public sealed class MainWindow : Window
         }
         catch (Exception error) { File.WriteAllText(output + ".error.txt", error.Message); Environment.ExitCode=1; Close(); }
     }
+    private const int ShowMaximized = 3;
+    private const int RestoreWindow = 9;
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hwnd, int command);
     [DllImport("user32.dll")] private static extern bool ReleaseCapture();
     [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
 }

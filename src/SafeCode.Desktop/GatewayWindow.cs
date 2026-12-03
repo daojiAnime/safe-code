@@ -15,7 +15,7 @@ internal sealed class GatewayWindow : Window
     private readonly WebView2 browser = new();
     private readonly Func<JsonElement, Task<JsonElement>> manage;
     private bool closed;
-    private static bool GatewayPage(string uri) => uri == Page ||
+    private static bool GatewayPage(string uri) => uri == Page || uri == Page+"#" ||
         (uri.StartsWith(Page+"#", StringComparison.Ordinal) &&
          Regex.IsMatch(uri.AsSpan(Page.Length+1), "\\A(?:gateways|gateway=[a-f0-9]{32})\\z"));
     public bool Busy { get; private set; }
@@ -25,8 +25,8 @@ internal sealed class GatewayWindow : Window
         this.manage = manage;
         Title = "Safe Code API · 网关管理";
         UseLayoutRounding = SnapsToDevicePixels = true;
-        Width = Math.Min(1100, SystemParameters.WorkArea.Width);
-        Height = Math.Min(690, Math.Min(SystemParameters.WorkArea.Height, Width * 0.72));
+        Width = Math.Min(1180, SystemParameters.WorkArea.Width);
+        Height = Math.Min(760, Math.Min(SystemParameters.WorkArea.Height, Width * 0.72));
         MinWidth = Math.Min(740, Width);
         MinHeight = Math.Min(420, Height);
         WindowStartupLocation = WindowStartupLocation.CenterOwner;

@@ -25,6 +25,7 @@ PROXY = '198.18.45.1'
 PROXY_EGRESS = '198.18.46.1'
 ORIGIN = '198.51.100.20'
 ORIGIN6 = '2001:db8:46::20'
+LINK_SERVICE = '169.254.42.10'
 USERNAME = b'fixture-user'
 PASSWORD = b'fixture-password'
 
@@ -242,6 +243,8 @@ def test(module_path, binary):
                 for literal in addresses:
                     ip(*prefix, 'addr', 'add', literal, 'dev', name, *(['nodad'] if ':' in literal else []))
             ip('-n', 'sc-origin', 'addr', 'add', ORIGIN + '/32', 'dev', 'lo')
+            ip('-n', 'sc-peer', 'addr', 'add', LINK_SERVICE + '/32', 'dev', 'lo')
+            ip('route', 'add', LINK_SERVICE + '/32', 'via', PROXY)
             ip('-n', 'sc-peer', 'route', 'add', ORIGIN + '/32', 'via', '198.18.46.20')
             for prefix, via, peer_via in (
                 ((), PROXY, PROXY_EGRESS),
@@ -254,18 +257,22 @@ def test(module_path, binary):
             start_proxy = ns('sc-peer', *helper, 'proxy')
             processes.append(child(*ns('sc-origin', *helper, 'origin', str(certificate), str(key))))
             processes.append(child(*helper, 'ingress'))
+            processes.append(child(*ns('sc-peer', *helper, 'link-service')))
             proxy_process = child(*start_proxy)
             processes.append(proxy_process)
             for _ in range(50):
                 listening = run(*ns('sc-origin', 'ss', '-ltn', 'sport = :443')).stdout
-                if str(ORIGIN) + ':443' in listening:
+                local_listening = run(*ns('sc-peer', 'ss', '-ltn', 'sport = :80')).stdout
+                if ORIGIN + ':443' in listening and LINK_SERVICE + ':80' in local_listening:
                     break
                 if processes[0].poll() is not None:
                     raise AssertionError('Origin fixture exited')
                 time.sleep(0.1)
             else:
-                raise AssertionError('Origin fixture never opened HTTPS')
+                raise AssertionError('Origin or link-local fixture did not start')
             assert source(*curl(f'https://{ORIGIN}')) == HOST
+            link_service = curl(f'http://{LINK_SERVICE}')
+            assert source(*link_service) == HOST
             assert udp_source() == HOST
             assert source(*curl(f'http://[{ORIGIN6}]:8080')) == '2001:db8:45::10'
             ingress = ns('sc-peer', *curl(f'http://{HOST}:22222'))
@@ -277,6 +284,7 @@ def test(module_path, binary):
             assert checked == {'tcp': True, 'udp': True, 'observedIp': PROXY_EGRESS}, checked
             enabled = policy.enable(proxy)
             assert enabled['guardActive'] and enabled['tunnelRunning'] and not enabled['issue'], enabled
+            assert source(*link_service) == HOST
             assert policy.observe() == PROXY_EGRESS
             assert source(*curl(f'http://[{ORIGIN6}]:8080')) == '2001:db8:46::1'
             assert source(*ingress) == PROXY
@@ -295,6 +303,7 @@ def test(module_path, binary):
                 raise AssertionError('UDP fell back to the physical network')
             run('systemctl', 'stop', policy.RELAY)
             assert policy.status()['guardActive']
+            assert source(*link_service) == HOST
             assert run(*curl(f'https://{ORIGIN}'), check=False).returncode
             assert run(*curl('--interface', 'sc-host', f'https://{ORIGIN}'), check=False).returncode
             assert source(*ingress) == PROXY
@@ -328,5 +337,7 @@ if __name__ == '__main__':
             server.serve_forever()
     elif sys.argv[1] == 'ingress':
         http.server.ThreadingHTTPServer((HOST, 22222), EchoHandler).serve_forever()
+    elif sys.argv[1] == 'link-service':
+        http.server.ThreadingHTTPServer((LINK_SERVICE, 80), EchoHandler).serve_forever()
     else:
         test(*sys.argv[1:])

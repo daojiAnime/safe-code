@@ -351,6 +351,30 @@ internal sealed class WebLocalVault
         }
     }
 
+    // 兼容旧版 SaveEncrypted 写入的 1 字节版本头格式：[0x01][12B nonce][16B tag][cipher]
+    public byte[] UnprotectBytesCompat(byte[] encrypted)
+    {
+        try
+        {
+            return UnprotectBytes(encrypted);
+        }
+        catch (CryptographicException) when (encrypted.Length >= 29 && encrypted[0] == 1)
+        {
+            byte[] key = GetOrCreateKey();
+            try
+            {
+                byte[] plain = new byte[encrypted.Length - 29];
+                using var aes = new AesGcm(key, 16);
+                aes.Decrypt(encrypted.AsSpan(1, 12), encrypted.AsSpan(29), encrypted.AsSpan(13, 16), plain);
+                return plain;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(key);
+            }
+        }
+    }
+
     public bool Exists(string relativePath) => File.Exists(Path.Combine(directory, relativePath));
 
     public void SaveEncrypted<T>(string relativePath, T value)
@@ -952,6 +976,7 @@ internal sealed class SafeCodeWebHost : IDisposable
     private readonly string dataDirectory;
     private readonly string baseUrl;
     private readonly WebLocalVault vault;
+    private readonly SavedLoginStore loginStore;
     private readonly ClientServices services;
     private readonly WebPreferences preferences;
     private readonly RdpDisplayPreferences desktopDisplay;
@@ -985,7 +1010,8 @@ internal sealed class SafeCodeWebHost : IDisposable
         this.dataDirectory = dataDirectory;
         this.baseUrl = baseUrl.TrimEnd('/');
         vault = new WebLocalVault(dataDirectory);
-        services = new ClientServices(dataDirectory, endpointEnabled: false, currentVersion: "0.4.21-debian13");
+        loginStore = new SavedLoginStore(Path.Combine(dataDirectory, "login.enc"), vault.ProtectBytes, vault.UnprotectBytesCompat);
+        services = new ClientServices(dataDirectory, endpointEnabled: false, currentVersion: "0.4.39-debian13");
         preferences = new WebPreferences(dataDirectory, vault);
         desktopDisplay = new RdpDisplayPreferences(dataDirectory);
         hostControl = new WebHostControl(dataDirectory, vault);
@@ -1184,15 +1210,18 @@ internal sealed class SafeCodeWebHost : IDisposable
                 return true;
 
             case "login.restoreAvailable":
-                return vault.Exists("login.enc");
+                return loginStore.Exists;
 
             case "login.load":
             case "login.restoreSaved":
-                return vault.LoadEncrypted<ConnectionSettings>("login.enc");
+                return loginStore.Load();
+
+            case "login.servers":
+                return loginStore.List();
 
             case "gateways.resume-settings":
             {
-                var remembered = vault.LoadEncrypted<ConnectionSettings>("login.enc");
+                var remembered = loginStore.Load();
                 if (remembered == null) return null;
                 bool resumeHost = File.Exists(Path.Combine(dataDirectory, "desktop-key.state")) &&
                     hostControl.CanResume(remembered);
@@ -1224,6 +1253,9 @@ internal sealed class SafeCodeWebHost : IDisposable
                 return true;
 
             case "connection.disconnect":
+                if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("switching", out var switching) &&
+                    switching.ValueKind == JsonValueKind.True && (session?.HasMounts == true || hostControl.Enabled))
+                    throw new InvalidOperationException("请先停用本机控制，并安全卸载目录，再切换服务器。");
                 if (Volatile.Read(ref activeMutations) > 0 || Interlocked.CompareExchange(ref connectionPending, 1, 0) != 0)
                     throw new InvalidOperationException("请等待当前操作完成后再退出登录。");
                 try
@@ -1263,7 +1295,6 @@ internal sealed class SafeCodeWebHost : IDisposable
                 {
                     connecting?.Dispose();
                     connecting = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    connecting.CancelAfter(TimeSpan.FromSeconds(90));
                     gatewayContext = null;
                     session?.Dispose();
                     cachedCloudPort = null;
@@ -1273,11 +1304,14 @@ internal sealed class SafeCodeWebHost : IDisposable
                     session = new SshSession(dataDirectory);
                     session.Log += text => QueueLog(activeStep, text);
                     session.DirectoryLog += text => QueueLog("folder", text);
-                    var settings = new ConnectionSettings(
-                        Read("host"),
-                        Read("username"),
-                        Read("password"),
-                        args.ValueKind == JsonValueKind.Object && args.TryGetProperty("port", out var p) ? p.GetInt32() : 22);
+                    string connectHost = Read("host");
+                    string connectUser = Read("username");
+                    int connectPort = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("port", out var p) ? p.GetInt32() : 22;
+                    var settings = args.ValueKind == JsonValueKind.Object &&
+                        args.TryGetProperty("savedProfile", out var savedProfile) &&
+                        savedProfile.ValueKind == JsonValueKind.True
+                        ? loginStore.Find(connectHost, connectUser, connectPort)
+                        : new ConnectionSettings(connectHost, connectUser, Read("password"), connectPort);
                     var current = session;
                     var server = await Task.Run(() => current.ConnectAsync(settings, _ => false, connecting.Token), connecting.Token);
                     pendingHostTrust = null;
@@ -1285,7 +1319,7 @@ internal sealed class SafeCodeWebHost : IDisposable
                     var warnings = new List<string>();
                     try
                     {
-                        vault.SaveEncrypted("login.enc", settings);
+                        loginStore.Save(settings);
                     }
                     catch (Exception error) when (error is IOException or UnauthorizedAccessException or CryptographicException)
                     {
@@ -1414,7 +1448,7 @@ internal sealed class SafeCodeWebHost : IDisposable
                 }
                 try
                 {
-                    vault.SaveEncrypted("login.enc", new ConnectionSettings(recovering.Host, recovering.LoginUsername, newPassword, recovering.Port));
+                    loginStore.Save(new ConnectionSettings(recovering.Host, recovering.LoginUsername, newPassword, recovering.Port));
                 }
                 catch
                 {
@@ -1486,6 +1520,8 @@ internal sealed class SafeCodeWebHost : IDisposable
                 if (!Flag("accepted"))
                     throw new InvalidOperationException("请先确认故障修复范围。");
                 activeStep = "gateway_repair";
+                if (Flag("cleanup"))
+                    return await RequireGatewaySession().CleanupPublicGatewayAsync(ct);
                 return await RequireGatewaySession().RepairPublicGatewayAsync(Flag("reinstallCloudCLI"), ct);
 
             case "safeCodeApi.enablePublic":
@@ -1540,6 +1576,10 @@ internal sealed class SafeCodeWebHost : IDisposable
             case "desktopKey.connection":
                 return keyAccess?.ConnectionStatus;
 
+            case "desktopKey.prefetchHistory":
+                keyAccess?.WakeHistory();
+                return true;
+
             case "desktopKey.mode":
                 if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("enabled", out var apiMode))
                     preferences.SetApiAccessMode(apiMode.GetBoolean());
@@ -1548,8 +1588,19 @@ internal sealed class SafeCodeWebHost : IDisposable
             case "desktopKey.status":
                 return await KeyAccess().RestoreAsync(ct, interactive: Flag("interactive"));
 
-            case "desktopKey.bashHistory":
-                return await KeyAccess().BashHistoryAsync(Read("session"), ct);
+            case "desktopKey.legacySessions":
+                return await KeyAccess().LegacyHistoryAsync(null, [], ct);
+
+            case "desktopKey.restoreLegacySessions":
+                return await KeyAccess().LegacyHistoryAsync(
+                    Read("context"),
+                    args.ValueKind == JsonValueKind.Object && args.TryGetProperty("ids", out var idsProp)
+                        ? idsProp.Deserialize<string[]>() ?? []
+                        : [],
+                    ct);
+
+            case "desktopKey.websiteTrial":
+                return await KeyAccess().ImportWebsiteTrialAsync(Read("code"), ct);
 
             case "desktopKey.list":
                 return await KeyAccess().ListKeysAsync(ct);
@@ -1637,7 +1688,7 @@ internal sealed class SafeCodeWebHost : IDisposable
                     nativeSsh = true;
                 }
                 catch { }
-                bool savedLogin = vault.LoadEncrypted<ConnectionSettings>("login.enc")?.Host == current.Host;
+                bool savedLogin = loginStore.Load()?.Host == current.Host;
                 bool freeRdp = PlatformLauncher.FindExecutable(
                     "sdl-freerdp",
                     "sdl-freerdp3",
@@ -1859,6 +1910,15 @@ internal sealed class SafeCodeWebHost : IDisposable
             case "account":
                 return await RequireSession().RequestAsync<AccountInfo>("account_info", null, ct);
 
+            case "desktop.credentials":
+            {
+                var credSession = RequireSession();
+                return await credSession.RequestAsync<JsonElement>(
+                    "desktop_credentials",
+                    new { host = credSession.Host, observedEgress = credSession.Server?.ObservedEgressIp },
+                    ct);
+            }
+
             case "desktop":
                 return await OpenRemoteDesktopAsync(RequireSession(), preferences.ReadResolution(), ct);
 
@@ -1872,6 +1932,9 @@ internal sealed class SafeCodeWebHost : IDisposable
                 activeStep = "cloud";
                 return await Task.Run(() => RequireSession().RequestAsync<ServerInfo>("cloud", null, ct), ct);
 
+            case "cloud.login":
+                return await RequireSession().ReadCloudCliLoginAsync(ct);
+
             case "cloud.open":
             {
                 var currentSession = RequireSession();
@@ -1880,7 +1943,7 @@ internal sealed class SafeCodeWebHost : IDisposable
                 if (Volatile.Read(ref activeMutations) > 0)
                     throw new InvalidOperationException("请等待当前部署完成后打开 CloudCLI。");
                 await currentSession.RequestAsync<ServerInfo>("cloud_setup", null, ct);
-                uint cloudPort = await EnsureTunnelAsync(currentSession, 3001, isCloud: true, ct);
+                uint cloudPort = await currentSession.ForwardCloudCliAsync(ct);
                 return new { url = "http://127.0.0.1:" + cloudPort };
             }
 
@@ -1931,8 +1994,8 @@ internal sealed class SafeCodeWebHost : IDisposable
                 cachedTunnelHost = currentSession.Host + ":" + currentSession.Port;
                 try
                 {
-                    var saved = vault.LoadEncrypted<ConnectionSettings>("login.enc");
-                    if (saved != null) vault.SaveEncrypted("login.enc", saved with { Host = currentSession.Host, Port = currentSession.Port });
+                    var saved = loginStore.Load();
+                    if (saved != null) loginStore.Save(saved with { Host = currentSession.Host, Port = currentSession.Port }, saved);
                 }
                 catch
                 {
@@ -1964,8 +2027,7 @@ internal sealed class SafeCodeWebHost : IDisposable
         dataDirectory,
         vault.ProtectBytes,
         vault.UnprotectBytes,
-        diagnostics: services,
-        openBash: (sessionId, callId) => BroadcastAsync(new { type = "bashDetail", session = sessionId, call = callId }));
+        diagnostics: services);
 
     private async Task<object> AuthorizeKeyDeviceAsync(CancellationToken ct)
     {
@@ -2024,8 +2086,7 @@ internal sealed class SafeCodeWebHost : IDisposable
                         : target.HostControlStatus.State == "connected"
                             ? "本次授权的 SSH 会话已断开，请重新启用接入。"
                             : target.HostControlStatus.Message,
-                    (force, token) => target.MaintainHostControlForChatAsync(token, force),
-                    () => target.HostNetworkGeneration));
+                    (force, token) => target.MaintainHostControlForChatAsync(token, force)));
             if (startedHere) keyStartedHost = target;
             pendingKeyDevice = null;
             return result;
@@ -2083,7 +2144,7 @@ internal sealed class SafeCodeWebHost : IDisposable
     private async Task<object> OpenRemoteDesktopAsync(SshSession currentSession, DesktopResolution resolution, CancellationToken ct)
     {
         if (currentSession.Server?.DesktopReady != true)
-            throw new InvalidOperationException("请先安装虚拟桌面。");
+            throw new DesktopNotReadyException();
 
         var mode = desktopDisplay.ReadMode();
         bool fullscreen = desktopDisplay.ReadFullscreen();
@@ -2683,7 +2744,7 @@ internal sealed class SafeCodeWebHost : IDisposable
     private SshSession RequireSession() =>
         Volatile.Read(ref connectionPending) == 0 && session?.IsConnected == true && session.Server != null
             ? session
-            : throw new InvalidOperationException("SSH 连接已断开，请重新连接。");
+            : throw new SshSessionUnavailableException("SSH 已断开，请重新连接。");
 
     public void Dispose()
     {

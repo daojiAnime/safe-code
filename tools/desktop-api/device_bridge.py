@@ -57,6 +57,24 @@ def pairing_lock(state, owner):
         yield
 
 
+def _allows_ssh_binding(state, owner, row):
+    return (row is None or not row[1]) and not (state/'device-required'/owner).is_file()
+
+
+def _ssh_bindings(state, owners):
+    bindings = {}
+    if not owners:
+        return bindings
+    pattern = next(iter(owners))+'-ssh-*' if len(owners) == 1 else '*-ssh-*'
+    for path in (state/'ssh-devices').glob(pattern):
+        owner, _, suffix = path.name.rpartition('-ssh-')
+        device = 'ssh-'+suffix
+        if owner in owners and SSH_DEVICE.fullmatch(device) and not path.is_symlink():
+            if owner not in bindings or device < bindings[owner]:
+                bindings[owner] = device
+    return bindings
+
+
 def paired_device(state, owner, db=None):
     """Honor one existing verified binding across both device transports."""
     database = state/'device-bridge.sqlite3'
@@ -68,14 +86,34 @@ def paired_device(state, owner, db=None):
         'ORDER BY ready DESC,expires DESC,rowid LIMIT 1',
         (owner, int(time.time())),
     ).fetchone()
-    if row and row[1]:
-        return row[0]
-    if not (state/'device-required'/owner).is_file():
-        matches = [path for path in (state/'ssh-devices').glob(owner+'-ssh-*')
-                   if SSH_DEVICE.fullmatch(path.name[len(owner)+1:]) and not path.is_symlink()]
-        if matches:
-            return min(matches).name[len(owner)+1:]
+
+    if _allows_ssh_binding(state, owner, row):
+        legacy = _ssh_bindings(state, {owner}).get(owner)
+        if legacy:
+            return legacy
     return row[0] if row else None
+
+
+def listed_devices(state, owners):
+    """Read the device table and legacy SSH markers once per admin list."""
+    owners = set(owners)
+    if not owners:
+        return {}
+    rows = {}
+    database = state/'device-bridge.sqlite3'
+    if database.is_file():
+        with closing(sqlite3.connect(database)) as db:
+            for owner, device, ready in db.execute(
+                'SELECT owner,id,ready FROM devices WHERE ready=1 OR expires>? '
+                'ORDER BY ready DESC,expires DESC,rowid', (int(time.time()),)
+            ):
+                if owner in owners:
+                    rows.setdefault(owner, (device, ready))
+
+    devices = {owner: row[0] for owner, row in rows.items()}
+    eligible = {owner for owner in owners if _allows_ssh_binding(state, owner, rows.get(owner))}
+    devices.update(_ssh_bindings(state, eligible))
+    return devices
 
 
 def require_paired_device(state, owner, device):
@@ -425,8 +463,18 @@ class Devices:
             raise DeviceOffline('SafeCode device control is offline')
         try:
             with socket.create_connection(('127.0.0.1', row['port']), timeout=2) as connection:
-                if not connection.recv(64).startswith(b'SSH-'):
-                    raise OSError()
+                prefix = b'SSH-'
+                received = b''
+                deadline = time.monotonic() + 2
+                while len(received) < len(prefix):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError()
+                    connection.settimeout(remaining)
+                    chunk = connection.recv(len(prefix) - len(received))
+                    received += chunk
+                    if not chunk or not prefix.startswith(received):
+                        raise OSError()
         except OSError:
             raise DeviceOffline('SafeCode device control is offline') from None
         return {'id': row['id'], 'platform': row['platform'], 'hostname': row['hostname'],
